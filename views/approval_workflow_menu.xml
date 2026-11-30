@@ -1,0 +1,49 @@
+<?xml version="1.0" encoding="utf-8"?>
+<odoo>
+    <!-- Both groups: a menu whose parent the user has no group for is dropped with it.
+         Each child says for itself who may see it. -->
+    <menuitem id="menu_approval_workflow_root"
+              name="Approvals"
+              web_icon="anansi_approval_workflow,static/description/icon.png"
+              groups="anansi_approval_workflow.group_approval_manager,anansi_approval_workflow.group_approval_menu"
+              sequence="120"/>
+
+    <!-- First on purpose: an app with no action of its own opens the action of its
+         first child, so Approvals lands straight on the workflow designer. -->
+    <menuitem id="menu_approval_workflow_designer"
+              groups="anansi_approval_workflow.group_approval_manager"
+              name="Approval Workflows"
+              parent="menu_approval_workflow_root"
+              action="action_approval_workflow"
+              sequence="10"/>
+
+    <!-- Filled at runtime by approval.workflow._sync_document_ui, one entry per
+         document type that has a workflow. -->
+    <menuitem id="menu_approval_workflow_pending"
+              name="Pending for Approval"
+              parent="menu_approval_workflow_root"
+              groups="anansi_approval_workflow.group_approval_menu"
+              sequence="15"/>
+
+    <menuitem id="menu_approval_workflow_history"
+              groups="anansi_approval_workflow.group_approval_manager"
+              name="Approval History"
+              parent="menu_approval_workflow_root"
+              action="action_approval_record"
+              sequence="20"/>
+
+    <menuitem id="menu_approval_workflow_configuration"
+              groups="anansi_approval_workflow.group_approval_manager"
+              name="Configuration"
+              parent="menu_approval_workflow_root"
+              sequence="100"/>
+
+    <!-- Kept where it has always been: a menu with no action and no visible child is
+         hidden, so removing this would take Configuration with it. -->
+    <menuitem id="menu_approval_workflow_rules"
+              groups="anansi_approval_workflow.group_approval_manager"
+              name="Approval Workflows"
+              parent="menu_approval_workflow_configuration"
+              action="action_approval_workflow"
+              sequence="10"/>
+</odoo>

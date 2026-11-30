@@ -1,0 +1,54 @@
+<?xml version="1.0" encoding="utf-8"?>
+<odoo>
+    <data>
+
+        <record id="privilege_approval_workflow" model="res.groups.privilege">
+            <field name="name">Approval Workflow</field>
+            <field name="category_id" ref="base.module_category_extra_tools"/>
+            <field name="sequence">50</field>
+        </record>
+
+        <record id="group_approval_user" model="res.groups">
+            <field name="name">User</field>
+            <field name="privilege_id" ref="privilege_approval_workflow"/>
+            <field name="sequence">10</field>
+            <field name="comment">Can send documents for approval and follow their status.
+                Approving a level still requires being one of its approvers.</field>
+        </record>
+
+        <!-- Outside the privilege on purpose: an add-on right that must combine with
+             either level, so it shows as its own checkbox under Extra Rights. -->
+        <record id="group_approval_menu" model="res.groups">
+            <field name="name">Show Pending Approval Menus</field>
+            <field name="privilege_id" eval="False"/>
+            <field name="sequence">15</field>
+            <field name="implied_ids" eval="[(4, ref('anansi_approval_workflow.group_approval_user'))]"/>
+            <field name="comment">Shows the "Pending for Approval" menus. Grant it to
+                the people who actually approve documents.</field>
+        </record>
+
+        <record id="group_approval_manager" model="res.groups">
+            <field name="name">Administrator</field>
+            <field name="privilege_id" ref="privilege_approval_workflow"/>
+            <field name="sequence">20</field>
+            <field name="implied_ids" eval="[(4, ref('anansi_approval_workflow.group_approval_user')),
+                                             (4, ref('anansi_approval_workflow.group_approval_menu'))]"/>
+            <field name="comment">Can configure the approval workflows, audit every
+                approval step and hand-pick the approvers of a running approval.</field>
+        </record>
+
+    </data>
+
+    <!-- Kept updatable: every internal user may send a document for approval and follow
+         its status. Deciding a level still requires being one of its approvers. -->
+    <record id="base.group_user" model="res.groups">
+        <field name="implied_ids" eval="[(4, ref('anansi_approval_workflow.group_approval_user'))]"/>
+    </record>
+
+    <!-- The Approvals app follows the Administrator group and nothing else; granting it
+         to the installing administrator directly keeps it off every base.group_system. -->
+    <record id="base.user_admin" model="res.users">
+        <field name="group_ids" eval="[(4, ref('anansi_approval_workflow.group_approval_manager'))]"/>
+    </record>
+
+</odoo>

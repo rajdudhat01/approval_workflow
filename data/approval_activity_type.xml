@@ -1,0 +1,14 @@
+<?xml version="1.0" encoding="utf-8"?>
+<odoo>
+    <!-- The to-do an approver is given while a document waits on them; a type of its
+         own so the engine can find its activities again whatever the language. -->
+    <data noupdate="1">
+        <record id="mail_activity_type_approval" model="mail.activity.type">
+            <field name="name">Approval</field>
+            <field name="icon">fa-check-square-o</field>
+            <field name="delay_count">0</field>
+            <field name="sequence">15</field>
+            <field name="summary">Approval</field>
+        </record>
+    </data>
+</odoo>

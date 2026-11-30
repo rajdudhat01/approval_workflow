@@ -1,0 +1,408 @@
+<?xml version="1.0" encoding="utf-8"?>
+<odoo>
+    <data>
+
+        <!-- Stage: the dialog where a step of the flow is designed -->
+        <record id="view_approval_workflow_stage_form" model="ir.ui.view">
+            <field name="name">approval.workflow.stage.form</field>
+            <field name="model">approval.workflow.stage</field>
+            <field name="arch" type="xml">
+                <form string="Stage">
+                    <sheet>
+                        <div class="oe_title">
+                            <label for="name" string="Stage"/>
+                            <h1><field name="name" placeholder="e.g. Submit For Approval"/></h1>
+                        </div>
+                        <field name="workflow_id" invisible="1"/>
+                        <group>
+                            <group string="Stage">
+                                <field name="stage_kind" readonly="1"/>
+                                <field name="native_value"
+                                       placeholder="None — the document waits here"/>
+                                <field name="native_method"
+                                       invisible="not native_value"
+                                       placeholder="Nothing reaches it on its own"/>
+                                <field name="fold"/>
+                                <div class="text-muted" colspan="2">
+                                    Model Status is the status of the model this stage
+                                    stands for, picked from the ones the model really
+                                    has. Give a stage one and reaching it moves the
+                                    document; leave it empty and the document waits here
+                                    holding whatever status it had.
+                                </div>
+                            </group>
+                            <group string="Placement">
+                                <!-- workflow_id, never parent.id: `parent` exists only inside
+                                     the Stages list, and elsewhere the form dies on it. -->
+                                <field name="before_stage_id" options="{'no_create': True}"
+                                       invisible="not workflow_id"
+                                       domain="[('workflow_id', '=', workflow_id), ('id', '!=', id)]"/>
+                                <field name="after_stage_id" options="{'no_create': True}"
+                                       invisible="not workflow_id"
+                                       domain="[('workflow_id', '=', workflow_id), ('id', '!=', id)]"/>
+                                <div class="text-muted" colspan="2" invisible="not workflow_id">
+                                    Pick the stage this one comes after and the stage that
+                                    follows it; the flow is renumbered to match. Stages can
+                                    also simply be dragged into place in the Stages list.
+                                </div>
+                                <div class="text-muted" colspan="2" invisible="workflow_id">
+                                    Save the workflow to place this stage between two others.
+                                    Until then, drag it where it belongs in the Stages list.
+                                </div>
+                            </group>
+                        </group>
+                        <div class="alert alert-warning" role="alert"
+                             invisible="not placement_warning">
+                            <field name="placement_warning" readonly="1" nolabel="1"
+                                   class="mb-0"/>
+                        </div>
+                        <group string="Approval">
+                            <field name="is_approval"/>
+                            <field name="approve_by" invisible="not is_approval"
+                                   placeholder="Same as the workflow"/>
+                            <field name="schedule_activity" invisible="not is_approval"/>
+                            <field name="block_self_approval" invisible="not is_approval"/>
+                            <field name="run_action_as" invisible="not is_approval"/>
+                        </group>
+                        <field name="approval_line_ids"
+                               context="{'default_workflow_id': workflow_id}">
+                            <list editable="bottom" string="Approval Levels">
+                                <field name="effective_approve_by" column_invisible="1"/>
+                                <field name="level" required="1"/>
+                                <field name="approve_by" placeholder="Same as the stage"
+                                       optional="show"/>
+                                <field name="job_id"
+                                       invisible="(approve_by or parent.approve_by) == 'user'"/>
+                                <field name="user_ids" widget="many2many_tags"
+                                       invisible="(approve_by or parent.approve_by) == 'job_position'"/>
+                                <field name="stage_ids" widget="many2many_tags"
+                                       string="Also On" optional="hide" readonly="1"/>
+                            </list>
+                        </field>
+                        <div class="text-muted" invisible="is_approval">
+                            Give this stage a level and it becomes an approval stage:
+                            documents stop here until every level below has approved.
+                        </div>
+                        <separator string="Buttons out of this stage"/>
+                        <div class="text-muted mb-2" invisible="workflow_id">
+                            Save the workflow to give this stage its buttons — a button
+                            names the stage it leads to, and those only become selectable
+                            once the workflow exists in the database.
+                        </div>
+                        <field name="transition_ids" readonly="not workflow_id"
+                               context="{'default_workflow_id': workflow_id}">
+                            <list editable="bottom" string="Buttons">
+                                <field name="sequence" widget="handle"/>
+                                <field name="name" required="1"
+                                       placeholder="e.g. Submit For Approval"/>
+                                <field name="trigger"/>
+                                <field name="next_stage_id" required="1"
+                                       options="{'no_create': True}"
+                                       domain="[('workflow_id', '=', parent.workflow_id),
+                                                ('id', '!=', parent.id)]"/>
+                                <field name="native_method" optional="show"/>
+                                <field name="button_style" optional="hide"/>
+                                <field name="group_ids" widget="many2many_tags" optional="hide"/>
+                            </list>
+                        </field>
+                    </sheet>
+                </form>
+            </field>
+        </record>
+
+        <record id="view_approval_workflow_stage_tree" model="ir.ui.view">
+            <field name="name">approval.workflow.stage.list</field>
+            <field name="model">approval.workflow.stage</field>
+            <field name="arch" type="xml">
+                <list string="Stages">
+                    <field name="sequence" widget="handle"/>
+                    <field name="name"/>
+                    <field name="stage_kind" readonly="1"/>
+                    <field name="is_approval" widget="boolean_toggle"/>
+                    <field name="level_count" string="Levels"/>
+                    <field name="transition_count" string="Buttons"/>
+                    <field name="button_summary" optional="show"/>
+                    <field name="native_method" optional="show"/>
+                    <field name="native_value" optional="hide"/>
+                    <field name="fold" optional="hide"/>
+                </list>
+            </field>
+        </record>
+
+        <!-- Workflow: the designer itself -->
+        <record id="view_approval_workflow_form" model="ir.ui.view">
+            <field name="name">approval.workflow.form</field>
+            <field name="model">approval.workflow</field>
+            <field name="arch" type="xml">
+                <form string="Approval Workflow">
+                    <header>
+                        <button name="action_load_defaults" type="object"
+                                string="Load Default Stages &amp; Buttons"
+                                class="btn-secondary" invisible="not model_name"
+                                help="Add the statuses this model already has as stages, and
+                                      the buttons between them. What is on the flow is left alone."/>
+                        <button name="action_repair_native_methods" type="object"
+                                string="Fix Model Actions" class="btn-warning"
+                                invisible="not broken_action_count"
+                                help="A button names a Model Action this document type has no
+                                      method for. This puts the model's own action back."/>
+                        <field name="broken_action_count" invisible="1"/>
+                    </header>
+                    <sheet>
+                        <widget name="web_ribbon" title="Archived" bg_color="text-bg-danger"
+                                invisible="active"/>
+                        <!-- The module that brought this document type is uninstalled: the
+                             workflow is archived, and everything designed on it is kept. -->
+                        <div class="alert alert-warning" role="alert"
+                             invisible="not unavailable_type">
+                            <p class="mb-1">
+                                <b>The module this workflow drove is no longer installed.</b>
+                                It has been archived and gates nothing. Its stages, buttons
+                                and approval levels are kept exactly as they were: install
+                                that module again and the workflow takes its model back by
+                                itself. Pick another model below to put it to a different
+                                use instead.
+                            </p>
+                            <field name="unavailable_type" readonly="1"/>
+                        </div>
+                        <div class="oe_title">
+                            <label for="name" string="Workflow"/>
+                            <h1><field name="name" placeholder="e.g. Purchase Approval"/></h1>
+                        </div>
+                        <group>
+                            <group>
+                                <field name="model_name"
+                                       required="not unavailable_type"/>
+                                <field name="available_status_field_ids"
+                                       invisible="1"/>
+                                <field name="status_field_id"
+                                       options="{'no_create': True, 'no_open': True}"
+                                       invisible="not model_name"
+                                       placeholder="Read from the model's own form"/>
+                                <field name="status_field" readonly="1"
+                                       invisible="not status_field"/>
+                                <!-- The domain widget needs the model to draw the field
+                                     list, and there is nothing to narrow before one is picked. -->
+                                <field name="applies_to_domain" widget="domain"
+                                       options="{'model': 'model_name', 'in_dialog': True}"
+                                       invisible="not model_name"/>
+                                <field name="status_bar" invisible="not model_name"/>
+                            </group>
+                            <group>
+                                <field name="approve_by" required="1" widget="radio"/>
+                                <field name="after_approval" required="1" widget="radio"/>
+                                <field name="confirm_transition_options" invisible="1"/>
+                                <field name="confirm_transition_id"
+                                       invisible="after_approval != 'automatic'"
+                                       required="after_approval == 'automatic'"
+                                       options="{'no_create': True, 'no_open': True}"/>
+                                <field name="company_id" groups="base.group_multi_company"
+                                       options="{'no_create': True}"
+                                       placeholder="Every company"/>
+                                <field name="active" invisible="1"/>
+                                <field name="model_label" invisible="1"/>
+                            </group>
+                        </group>
+                        <div class="alert alert-info" role="alert" invisible="not flow_summary">
+                            <field name="flow_summary" readonly="1" nolabel="1" class="mb-0"/>
+                        </div>
+                        <!-- An approval stage the document type walks past on its own; a
+                             warning, since the flows already drawn that way must still save. -->
+                        <div class="alert alert-warning" role="alert"
+                             invisible="not placement_warning">
+                            <field name="placement_warning" readonly="1" nolabel="1"
+                                   class="mb-0"/>
+                        </div>
+                        <notebook>
+                            <page name="approval_users" string="Approval Users">
+                                <div class="alert alert-info" role="alert" invisible="id">
+                                    Save the workflow first — an approval level has to name
+                                    the stages it holds up, and the stages only become
+                                    selectable once they exist in the database.
+                                </div>
+                                <field name="approval_line_ids" readonly="not id"
+                                       context="{'default_workflow_id': id}">
+                                    <list editable="bottom" string="Approval Users">
+                                        <field name="effective_approve_by" column_invisible="1"/>
+                                        <field name="stage_ids" required="1"
+                                               widget="many2many_tags"
+                                               options="{'no_create': True}"
+                                               domain="[('workflow_id', '=', parent.id)]"/>
+                                        <!-- Read off the line and its parent: effective_approve_by
+                                             resolves through the saved workflow, not the one on screen. -->
+                                        <field name="user_ids" widget="many2many_tags"
+                                               invisible="(approve_by or parent.approve_by) == 'job_position'"/>
+                                        <field name="job_id"
+                                               invisible="(approve_by or parent.approve_by) == 'user'"/>
+                                        <field name="level" required="1"/>
+                                        <field name="approve_by" optional="hide"
+                                               placeholder="Same as the stage"/>
+                                    </list>
+                                </field>
+                                <p class="text-muted">
+                                    Every approval level of this workflow. Pick one stage or
+                                    several: the level holds up each of them, and a stage
+                                    that is given a level becomes an approval stage on its
+                                    own. Levels are asked in order — First, then Second —
+                                    and the document moves on once the last one has approved.
+                                </p>
+                            </page>
+                            <page name="stages" string="Stages">
+                                <field name="stage_ids"
+                                       context="{'default_workflow_id': id,
+                                                 'awf_model_name': model_name,
+                                                 'awf_status_field': status_field,
+                                                 'awf_applies_to': applies_to_domain}">
+                                    <!-- open_form_view: an editable list offers no way into
+                                         a row's form, where all a stage carries lives. -->
+                                    <list editable="bottom" string="Stages"
+                                          open_form_view="1">
+                                        <field name="sequence" widget="handle"/>
+                                        <field name="name" required="1"
+                                               placeholder="e.g. Submit For Approval"/>
+                                        <!-- force_save: the client drops readonly fields on
+                                             save, and the onchange fills these two in. -->
+                                        <field name="stage_kind" readonly="1"/>
+                                        <field name="native_value" optional="show"/>
+                                        <field name="is_approval" widget="boolean_toggle"/>
+                                        <field name="level_count" string="Levels"/>
+                                        <field name="transition_count" string="Buttons"/>
+                                        <field name="button_summary" optional="show"/>
+                                        <field name="native_method" optional="show"
+                                               force_save="1"/>
+                                        <field name="fold" optional="hide"/>
+                                    </list>
+                                </field>
+                                <p class="text-muted">
+                                    Default stages are the statuses the model already has —
+                                    Model Status says which one each stands for, picked from
+                                    the model's own. Add your own stages here and drag them
+                                    where they belong, or open one to set the stage it comes
+                                    after and the stage that follows it. Open a stage to give
+                                    it approval levels.
+                                </p>
+                            </page>
+                            <page name="buttons" string="Buttons">
+                                <div class="alert alert-info" role="alert" invisible="id">
+                                    <p class="mb-1">
+                                        <b>These buttons are created when you save.</b>
+                                        A button points at two stages, and the stages on the
+                                        Stages page have no identity of their own until the
+                                        workflow is saved — until then they cannot be pointed
+                                        at.
+                                    </p>
+                                    <field name="default_button_preview" nolabel="1"
+                                           readonly="1"/>
+                                </div>
+                                <field name="transition_ids" readonly="not id"
+                                       context="{'default_workflow_id': id,
+                                                 'awf_model_name': model_name,
+                                                 'awf_status_field': status_field,
+                                                 'awf_applies_to': applies_to_domain}">
+                                    <list editable="bottom" string="Buttons">
+                                        <field name="sequence" widget="handle"/>
+                                        <!-- A button landing on the stage it starts from would
+                                             move nothing, so neither drop-down offers it. -->
+                                        <field name="stage_id" required="1"
+                                               options="{'no_create': True}"
+                                               domain="[('workflow_id', '=', parent.id),
+                                                        ('id', '!=', next_stage_id)]"/>
+                                        <field name="name" required="1"
+                                               placeholder="e.g. Submit For Approval"/>
+                                        <field name="trigger"/>
+                                        <field name="next_stage_id" required="1"
+                                               options="{'no_create': True}"
+                                               domain="[('workflow_id', '=', parent.id),
+                                                        ('id', '!=', stage_id)]"/>
+                                        <field name="native_method" optional="show"/>
+                                        <field name="button_style" optional="hide"/>
+                                        <field name="group_ids" widget="many2many_tags"
+                                               optional="hide"/>
+                                        <field name="generated" optional="hide"
+                                               readonly="1"/>
+                                        <field name="active" column_invisible="1"/>
+                                    </list>
+                                </field>
+                                <p class="text-muted">
+                                    One row per button the document shows: the stage it appears
+                                    on, its label, what pressing it does, and the stage it leads
+                                    to. The buttons of the document type's own stages are loaded
+                                    with them; add a row for a custom stage, or press Load
+                                    Default Stages &amp; Buttons to bring back a default that
+                                    was deleted. Approve only shows to the approvers
+                                    of the level the document is waiting on.
+                                    Model Action is the method run on the document so that
+                                    reaching a default stage really confirms, validates or posts
+                                    it; it is picked from the actions the model declares, never
+                                    typed.
+                                </p>
+                            </page>
+                        </notebook>
+                    </sheet>
+                </form>
+            </field>
+        </record>
+
+        <record id="view_approval_workflow_tree" model="ir.ui.view">
+            <field name="name">approval.workflow.list</field>
+            <field name="model">approval.workflow</field>
+            <field name="arch" type="xml">
+                <list string="Approval Workflows"
+                      decoration-muted="unavailable_type">
+                    <field name="name"/>
+                    <field name="model_name"/>
+                    <field name="status_field" optional="show"/>
+                    <field name="applies_to_domain" optional="hide"/>
+                    <field name="unavailable_type" optional="hide"/>
+                    <field name="stage_count" string="Stages"/>
+                    <field name="approval_stage_count" string="Approval Stages"/>
+                    <field name="flow_summary" optional="show"/>
+                    <field name="approve_by" optional="hide"/>
+                    <field name="active" optional="hide"/>
+                </list>
+            </field>
+        </record>
+
+        <record id="view_approval_workflow_search" model="ir.ui.view">
+            <field name="name">approval.workflow.search</field>
+            <field name="model">approval.workflow</field>
+            <field name="arch" type="xml">
+                <search string="Approval Workflows">
+                    <field name="name"/>
+                    <field name="model_name"/>
+                    <filter name="with_approval" string="With Approval"
+                            domain="[('stage_ids.is_approval', '=', True)]"/>
+                    <separator/>
+                    <filter name="module_gone" string="Module Uninstalled"
+                            domain="[('unavailable_type', '!=', False)]"/>
+                    <filter name="inactive" string="Archived" domain="[('active', '=', False)]"/>
+                    <group>
+                        <filter name="group_model" string="Model" context="{'group_by': 'model_name'}"/>
+                    </group>
+                </search>
+            </field>
+        </record>
+
+        <record id="action_approval_workflow" model="ir.actions.act_window">
+            <field name="name">Approval Workflows</field>
+            <field name="res_model">approval.workflow</field>
+            <field name="view_mode">list,form</field>
+            <field name="view_id" ref="view_approval_workflow_tree"/>
+            <field name="search_view_id" ref="view_approval_workflow_search"/>
+            <field name="help" type="html">
+                <p class="o_view_nocontent_smiling_face">Design an approval workflow</p>
+                <p>
+                    Pick a model — every model the modules installed here bring with them
+                    is offered, under its own name and its technical one — say which of
+                    its fields holds the stages, and its own statuses load as stages,
+                    together with the buttons its form really has. Slip your own stages in
+                    between them, say which of them need an approval and by whom, then wire
+                    the buttons that carry a document from one stage to the next. A model
+                    with a great many statuses starts empty instead, and its stages are
+                    added by hand.
+                </p>
+            </field>
+        </record>
+
+    </data>
+</odoo>

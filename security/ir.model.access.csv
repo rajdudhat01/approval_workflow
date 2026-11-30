@@ -1,0 +1,13 @@
+id,name,model_id:id,group_id:id,perm_read,perm_write,perm_create,perm_unlink
+access_approval_workflow_user,approval.workflow.user,model_approval_workflow,base.group_user,1,0,0,0
+access_approval_workflow_manager,approval.workflow.manager,model_approval_workflow,group_approval_manager,1,1,1,1
+access_approval_workflow_line_user,approval.workflow.line.user,model_approval_workflow_line,base.group_user,1,0,0,0
+access_approval_workflow_line_manager,approval.workflow.line.manager,model_approval_workflow_line,group_approval_manager,1,1,1,1
+access_approval_workflow_stage_user,approval.workflow.stage.user,model_approval_workflow_stage,base.group_user,1,0,0,0
+access_approval_workflow_stage_manager,approval.workflow.stage.manager,model_approval_workflow_stage,group_approval_manager,1,1,1,1
+access_approval_workflow_transition_user,approval.workflow.transition.user,model_approval_workflow_transition,base.group_user,1,0,0,0
+access_approval_workflow_transition_manager,approval.workflow.transition.manager,model_approval_workflow_transition,group_approval_manager,1,1,1,1
+access_approval_record_user,approval.record.user,model_approval_record,base.group_user,1,0,0,0
+access_approval_record_manager,approval.record.manager,model_approval_record,group_approval_manager,1,1,1,1
+access_approval_update_lines_user,approval.update.lines.user,model_approval_update_lines,base.group_user,1,1,1,1
+access_ir_model_fields_approval_manager,ir.model.fields.approval.manager,base.model_ir_model_fields,group_approval_manager,1,0,0,0

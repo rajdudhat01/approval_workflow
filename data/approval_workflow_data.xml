@@ -1,0 +1,13 @@
+<?xml version="1.0" encoding="utf-8"?>
+<odoo>
+    <!-- noupdate: a seed, not a setting this module owns, so an administrator who
+         edits the list keeps their answer through every upgrade. -->
+    <data noupdate="1">
+
+        <record id="param_excluded_models" model="ir.config_parameter">
+            <field name="key">anansi_approval_workflow.excluded_models</field>
+            <field name="value"></field>
+        </record>
+
+    </data>
+</odoo>

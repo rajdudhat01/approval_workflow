@@ -1,0 +1,123 @@
+<?xml version="1.0" encoding="utf-8"?>
+<odoo>
+    <data>
+
+        <record id="view_approval_record_tree" model="ir.ui.view">
+            <field name="name">approval.record.list</field>
+            <field name="model">approval.record</field>
+            <field name="arch" type="xml">
+                <list string="Approval History" create="0" edit="0">
+                    <field name="res_ref"/>
+                    <field name="res_model" optional="hide"/>
+                    <field name="stage_name" string="Stage"/>
+                    <field name="level"/>
+                    <field name="job_id" optional="hide"/>
+                    <field name="approved_user_id"/>
+                    <field name="approved_date"/>
+                    <field name="note" optional="hide"/>
+                    <field name="status" widget="badge"
+                           decoration-success="status == 'approved'"
+                           decoration-danger="status == 'rejected'"
+                           decoration-warning="status == 'pending'"/>
+                    <field name="is_cancelled" optional="hide"/>
+                    <field name="orphan_state" optional="hide"/>
+                    <button name="action_open_document" type="object" icon="fa-external-link"
+                            title="Open Document"/>
+                    <button name="action_remove_entry" type="object" icon="fa-trash-o"
+                            title="Remove this approval"
+                            groups="anansi_approval_workflow.group_approval_manager"
+                            confirm="Remove this approval? The document loses the clearance it was given and has to be approved again. Its own status is not rewound."/>
+                </list>
+            </field>
+        </record>
+
+        <record id="view_approval_record_form" model="ir.ui.view">
+            <field name="name">approval.record.form</field>
+            <field name="model">approval.record</field>
+            <field name="arch" type="xml">
+                <form string="Approval" create="0" edit="0">
+                    <header>
+                        <button name="action_remove_entry" type="object"
+                                string="Remove Approval" class="btn-danger"
+                                groups="anansi_approval_workflow.group_approval_manager"
+                                confirm="Remove this approval? The document loses the clearance it was given and has to be approved again. Its own status is not rewound."/>
+                        <button name="action_open_document" type="object"
+                                string="Open Document" class="btn-secondary"/>
+                    </header>
+                    <sheet>
+                        <group>
+                            <group>
+                                <field name="res_ref"/>
+                                <field name="res_model"/>
+                                <field name="res_id"/>
+                                <field name="stage_name" string="Stage"/>
+                                <field name="level"/>
+                            </group>
+                            <group>
+                                <field name="status"/>
+                                <field name="approved_user_id"/>
+                                <field name="approved_date"/>
+                                <field name="job_id"/>
+                                <field name="is_cancelled"/>
+                                <field name="orphan_state"/>
+                            </group>
+                        </group>
+                        <group string="Note">
+                            <field name="note" nolabel="1"/>
+                        </group>
+                    </sheet>
+                </form>
+            </field>
+        </record>
+
+        <record id="view_approval_record_search" model="ir.ui.view">
+            <field name="name">approval.record.search</field>
+            <field name="model">approval.record</field>
+            <field name="arch" type="xml">
+                <search string="Approval History">
+                    <field name="approved_user_id"/>
+                    <field name="res_model"/>
+                    <filter name="filter_approved" string="Approved"
+                            domain="[('status', '=', 'approved')]"/>
+
+                    <separator/>
+                    <filter name="filter_mine" string="Decided by Me"
+                            domain="[('approved_user_id', '=', uid)]"/>
+                    <separator/>
+                    <filter name="filter_current" string="Current Attempt"
+                            domain="[('is_cancelled', '=', False)]"/>
+                    <separator/>
+                    <filter name="filter_set_aside" string="Set Aside"
+                            domain="[('orphan_state', '!=', False)]"
+                            help="Steps whose document type this database cannot reach any
+                                  more; kept as history, left out of the engine."/>
+                    <group>
+                        <filter name="group_by_model" string="Document Type"
+                                context="{'group_by': 'res_model'}"/>
+                        <filter name="group_by_status" string="Status"
+                                context="{'group_by': 'status'}"/>
+                        <filter name="group_by_stage" string="Stage"
+                                context="{'group_by': 'stage_id'}"/>
+                        <filter name="group_by_level" string="Approval Level"
+                                context="{'group_by': 'level'}"/>
+                        <filter name="group_by_user" string="Approved By"
+                                context="{'group_by': 'approved_user_id'}"/>
+                    </group>
+                </search>
+            </field>
+        </record>
+
+        <record id="action_approval_record" model="ir.actions.act_window">
+            <field name="name">Approval History</field>
+            <field name="res_model">approval.record</field>
+            <field name="view_mode">list,form</field>
+            <field name="search_view_id" ref="view_approval_record_search"/>
+            <field name="context">{'search_default_group_by_model': 1}</field>
+            <field name="help" type="html">
+                <p class="o_view_nocontent_smiling_face">No approval recorded yet</p>
+                <p>Every approval taken on a document is listed here.</p>
+            </field>
+        </record>
+
+    </data>
+</odoo>
