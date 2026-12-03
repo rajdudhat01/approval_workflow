@@ -9,12 +9,17 @@ from markupsafe import Markup
 
 from odoo import _, api, fields, models, tools
 from odoo.exceptions import ValidationError
+from odoo.tools import SQL
+# Odoo refuses to delete a field that is not a manual one unless this is set; it
+# is the same door the uninstaller goes through to take its own fields away.
+from odoo.addons.base.models.ir_model import MODULE_UNINSTALL_FLAG
 from odoo.fields import Command
 from odoo.tools.safe_eval import safe_eval
 
 from .approval_workflow_mixin import (
     EXCLUSION_PARAMETER, KEY_MIXIN, MIXIN, MODULE, RAW_VIEW, _domain_field_names,
-    approval_models, offer_models, status_fields,
+    approval_models, engine_field_names, is_approval_model, offer_models,
+    status_fields,
 )
 from .approval_workflow_stage import SEQUENCE_STEP
 
@@ -1206,6 +1211,13 @@ class ApprovalWorkflow(models.Model):
                 and len(self.confirm_transition_options) == 1):
             self.confirm_transition_id = self.confirm_transition_options
 
+    @api.constrains('approve_by')
+    def _check_levels_still_name_somebody(self):
+        """The levels resolve Approve By through the workflow, and a constraint does not
+        follow a relation: changing it here has to re-check them itself."""
+        self.approval_line_ids._check_the_level_names_somebody()
+        self.approval_line_ids._check_person_once_per_stage()
+
     @api.constrains('after_approval', 'confirm_transition_id')
     def _check_confirm_with(self):
         for workflow in self:
@@ -1485,8 +1497,14 @@ class ApprovalWorkflow(models.Model):
         """The active workflows over `model_name`, narrowest first: a company's own
         before the open one, and within each the one that names its documents."""
         domain = [('model_name', '=', model_name), ('active', '=', True)]
-        found = self.search(domain + [('company_id', 'in', [company_id, False])]
-                            if company_id else domain + [('company_id', '=', False)])
+        # sudo: whether a workflow drives a document is a fact about the document, not
+        # about who is looking. Read as the reader and the company rules would answer
+        # differently per user, while this answer is cached per (model, company) for
+        # all of them — and a reader who cannot see the workflow would walk past the
+        # gate rather than be stopped by it.
+        found = self.sudo().search(
+            domain + [('company_id', 'in', [company_id, False])]
+            if company_id else domain + [('company_id', '=', False)])
         return tuple(found.sorted(
             key=lambda workflow: (
                 # A company's own first, then the narrower of what is left.
@@ -2290,9 +2308,80 @@ class ApprovalWorkflow(models.Model):
         """Delete workflows, then let the database catch up with what is left. The pass
         runs on nothing, not on self: these rows are gone."""
         self._release_waiting_documents()
+        # Read while the rows are still here: self is empty once they are deleted.
+        driven = {workflow.model_name for workflow in self if workflow.model_name}
         res = super().unlink()
+        self._drop_engine_fields(driven)
         self.browse()._after_configuration_change()
         return res
+
+    def _drop_engine_fields(self, model_names):
+        """Take the engine off a model the last workflow for it has just left, so a
+        model is given back as it was found. Only where nothing ever happened there:
+        a model that carries real approvals keeps them, and is cleaned by hand."""
+        registry = self.env.registry
+        orphaned, in_use = [], {}
+        for name in model_names:
+            if self.with_context(active_test=False).search_count(
+                    [('model_name', '=', name)]):
+                continue                      # another workflow still drives it
+            if is_approval_model(registry, name):
+                continue                      # it earns the engine on its own
+            carried = self._engine_data_carried(name)
+            if carried:
+                in_use[name] = carried
+            else:
+                orphaned.append(name)
+        for name, carried in in_use.items():
+            _logger.info(
+                "%s: leaving the engine's fields on %s, which still carries %s "
+                "approval values; remove them by hand once they are not wanted",
+                MODULE, name, carried,
+            )
+        if not orphaned:
+            return True
+        fields = self.env['ir.model.fields'].sudo().search([
+            ('name', 'in', engine_field_names(self.env)),
+            ('model', 'in', orphaned),
+        ])
+        if fields:
+            _logger.info("%s: removing the engine's fields from %s",
+                         MODULE, ', '.join(sorted(orphaned)))
+            # Unlinking the field drops its column with it, so the table is left as
+            # the engine found it rather than carrying a column nothing reads.
+            fields.with_context(**{MODULE_UNINSTALL_FLAG: True}).unlink()
+        return True
+
+    def _engine_data_carried(self, model_name):
+        """How much of an approval this model still holds: documents past Draft, and
+        the steps recorded against them. Zero means nothing ever ran here."""
+        model = self.env.get(model_name)
+        if model is None:
+            # The model is gone, so nothing can be read to judge it by. Left alone.
+            return -1
+        carried = self.env['approval.record'].sudo().search_count(
+            [('res_model', '=', model_name)])
+        tests = (
+            ("approva_state", "approva_state IS NOT NULL AND approva_state <> 'draft'"),
+            ("level_val", "level_val IS NOT NULL AND level_val <> 0"),
+            ("approval_custom_stage_id", "approval_custom_stage_id IS NOT NULL"),
+            ("approval_parked_state", "approval_parked_state IS NOT NULL"),
+        )
+        self.env.cr.execute(
+            "SELECT column_name FROM information_schema.columns "
+            "WHERE table_schema = current_schema() AND table_name = %s",
+            (model._table,),
+        )
+        present = {row[0] for row in self.env.cr.fetchall()}
+        for column, where in tests:
+            if column not in present:
+                continue
+            self.env.cr.execute(
+                SQL("SELECT count(*) FROM %s WHERE %s",
+                    SQL.identifier(model._table), SQL(where)),
+            )
+            carried += self.env.cr.fetchone()[0]
+        return carried
 
     def _release_waiting_documents(self):
         """Let go of the documents still waiting on a workflow that is being deleted,
@@ -2586,6 +2675,18 @@ class ApprovalWorkflowLine(models.Model):
         'res.users', 'approval_workflow_line_user_rel', 'line_id', 'user_id',
         string="Approval Users",
     )
+    allowed_approver_ids = fields.Many2many(
+        'res.users', string="Users Who May Approve",
+        compute='_compute_allowed_approvers',
+        help="The users this level may name: the ones allowed to read the model this "
+             "workflow drives. Somebody who cannot open the document cannot approve it.",
+    )
+    allowed_job_ids = fields.Many2many(
+        'hr.job', string="Positions Which May Approve",
+        compute='_compute_allowed_approvers',
+        help="The job positions this level may name: the ones at least one of the "
+             "model's readers holds.",
+    )
     approve_by = fields.Selection(
         [('job_position', 'Job Position'), ('user', 'Users')], string="Approve By",
         help="Left empty, the stage's — then the workflow's — setting applies.",
@@ -2657,6 +2758,46 @@ class ApprovalWorkflowLine(models.Model):
                         ),
                     ))
 
+    @api.constrains('stage_ids', 'level', 'user_ids', 'job_id', 'approve_by',
+                    'workflow_id')
+    def _check_person_once_per_stage(self):
+        """Nobody decides twice in the same chain: whoever a level names is refused at
+        the other levels of its stages, named outright or reached through a position.
+
+        Two levels approving by job position name roles, not people, so different
+        positions pass even where one person holds both -- that person then decides
+        once as each. The same position twice is still one role asked twice."""
+        labels = dict(self._fields['level'].selection)
+        resolved = {}
+
+        def approvers(line):
+            if line.id not in resolved:
+                resolved[line.id] = line._approvers()
+            return resolved[line.id]
+
+        for line in self:
+            for other in line.workflow_id.approval_line_ids:
+                if other == line or other.level == line.level:
+                    continue
+                shared = line.stage_ids & other.stage_ids
+                if not shared:
+                    continue
+                if (line._effective_approve_by() == 'job_position'
+                        and other._effective_approve_by() == 'job_position'
+                        and line.job_id != other.job_id):
+                    continue
+                both = approvers(line) & approvers(other)
+                if both:
+                    raise ValidationError(_(
+                        "%(who)s approves both the %(one)s and the %(two)s level of "
+                        "%(stage)s.\nOne person decides once: name somebody else at "
+                        "one of those levels.",
+                        who=", ".join(both.mapped('name')),
+                        one=labels.get(line.level, line.level),
+                        two=labels.get(other.level, other.level),
+                        stage=", ".join(shared.mapped('name')),
+                    ))
+
     # --- Helpers -------------------------------------------------------------
     @api.model
     def _stages_from_vals(self, vals):
@@ -2693,7 +2834,88 @@ class ApprovalWorkflowLine(models.Model):
             if company:
                 domain.append(('company_id', 'in', company.ids))
             users = self.env['hr.employee'].sudo().search(domain).user_id
-        return users - self._self_approvers(document, stage)
+        users -= self._self_approvers(document, stage)
+        if document is None or not document:
+            return users
+        # Asked of the document rather than of the model, so a record rule answers too:
+        # a user who cannot open it cannot approve it, and naming them would park the
+        # document where nobody can decide.
+        return users.filtered(lambda user: document.with_user(user).has_access('read'))
+
+    # --- Who this level may name ----------------------------------------------
+    @api.depends('workflow_id.model_name', 'stage_ids.workflow_id.model_name')
+    def _compute_allowed_approvers(self):
+        """Narrow both pickers to whoever could actually approve, worked out from the
+        workflow's own model, so it follows every module without naming one."""
+        cache = {}
+        for line in self:
+            model_name = (line.workflow_id.model_name
+                          or line.stage_ids[:1].workflow_id.model_name)
+            if model_name not in cache:
+                cache[model_name] = self._model_readers(model_name)
+            users, jobs = cache[model_name]
+            line.allowed_approver_ids = users
+            line.allowed_job_ids = jobs
+
+    @api.model
+    def _model_readers(self, model_name):
+        """The internal users who may work in the app owning `model_name`, and the job
+        positions at least one of them holds.
+
+        The model's defining module names a category, and the privileges on it -- or on
+        one it descends from -- carry the groups the user form's app pickers set. Where
+        no app resolves, as for a model `base` defines, read access answers instead so
+        the picker narrows rather than emptying."""
+        def unnarrowed():
+            """Both pickers whole, for when neither an app nor an access list answers."""
+            return (
+                self.env['res.users'].search(
+                    [('share', '=', False), ('active', '=', True)],
+                ),
+                self.env['hr.job'].search([]),
+            )
+
+        if not model_name or model_name not in self.env:
+            return unnarrowed()
+
+        model = self.env['ir.model'].sudo().search(
+            [('model', '=', model_name)], limit=1,
+        )
+        xmlid = model.get_external_id().get(model.id) or ''
+        module = self.env['ir.module.module'].sudo().search(
+            [('name', '=', xmlid.split('.')[0])], limit=1,
+        )
+        # The privilege sits on a parent of the module's own category as often as on it,
+        # so every ancestor counts.
+        categories = self.env['ir.module.category'].browse()
+        category = module.category_id
+        while category:
+            categories |= category
+            category = category.parent_id
+        groups = self.env['res.groups.privilege'].sudo().search(
+            [('category_id', 'in', categories.ids)],
+        ).group_ids
+
+        if not groups:
+            # No app to ask about: fall back to read access on the model itself.
+            acls = self.env['ir.model.access'].sudo().search([
+                ('model_id.model', '=', model_name),
+                ('perm_read', '=', True),
+            ])
+            if not acls or any(not acl.group_id for acl in acls):
+                return unnarrowed()
+            groups = acls.group_id
+
+        # all_group_ids carries the implied groups too, so Sales / Administrator is
+        # found where the privilege names Sales / User.
+        users = self.env['res.users'].search([
+            ('share', '=', False), ('active', '=', True),
+            ('all_group_ids', 'in', groups.ids),
+        ])
+        jobs = self.env['hr.employee'].sudo().search(
+            [('user_id', 'in', users.ids)],
+        ).job_id
+        return users, jobs
 
     def _approval_company(self, document):
         """The company a job position should be resolved in, or an empty recordset."""

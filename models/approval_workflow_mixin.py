@@ -164,6 +164,18 @@ def offer_models(registry):
     return [name for name in registry.models if can_hold_a_flow(registry, name)]
 
 
+def engine_field_names(env):
+    """Every field the engine gives a model, read off the mixin that gives them rather
+    than listed by hand, so a field added to the mixin is never left behind.
+
+    display_name is left out on purpose: the mixin only restates a field the model
+    already has of its own, and removing it would take the model's own with it."""
+    return [
+        name for name in env[MIXIN]._fields
+        if name not in models.MAGIC_COLUMNS and name not in ('id', 'display_name')
+    ]
+
+
 def is_approval_model(registry, name):
     """Whether the workflow can drive `name` without being asked: a model that looks
     like a document, with a status and a chatter. Never judged by its name."""
@@ -1573,16 +1585,23 @@ class ApprovalWorkflowMixin(models.AbstractModel):
                 raise ValidationError(_(
                     "The approval stage %s has no approval level.", stage.name,
                 ))
+            # Every level, not only the first. Refuse now rather than parking the
+            # document where nobody can decide — typically a job position whose
+            # employees have no user, or none the model lets read it. A level above
+            # checked only on arrival would stop the document after an approval had
+            # already been given, which there is then no clean way back from.
+            for item in stage.approval_line_ids.sorted(
+                    lambda rec: int(rec.level or 0)):
+                if not item._approvers(self, stage):
+                    raise ValidationError(_(
+                        "The %(level)s level of %(stage)s has no approver.\n"
+                        "Check the Approval Workflow configuration.",
+                        level=dict(item._fields['level'].selection).get(
+                            item.level, item.level,
+                        ),
+                        stage=stage.name,
+                    ))
             approvers = line._approvers(self, stage)
-            if not approvers:
-                # Refuse now rather than parking the document where nobody can decide;
-                # typically a job position whose employees have no user.
-                raise ValidationError(_(
-                    "The %(level)s level of %(stage)s has no approver.\n"
-                    "Check the Approval Workflow configuration.",
-                    level=dict(line._fields['level'].selection).get(line.level, line.level),
-                    stage=stage.name,
-                ))
             vals.update({
                 'approva_state': 'pending',
                 'level_val': int(line.level),

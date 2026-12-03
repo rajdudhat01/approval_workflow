@@ -14,4 +14,63 @@
         </record>
 
     </data>
+
+    <!-- Kept updatable: a company boundary corrected in a later version has to reach
+         the databases already running, which noupdate would stop. -->
+    <data>
+
+        <!-- The configuration belongs to the company that wrote it. A workflow with no
+             company is every company's, so it stays readable by all of them; the three
+             models below carry no company of their own and follow their workflow's. -->
+        <record id="approval_workflow_company_rule" model="ir.rule">
+            <field name="name">Approval Workflow: multi-company</field>
+            <field name="model_id" ref="model_approval_workflow"/>
+            <field name="global" eval="True"/>
+            <field name="domain_force">
+                ['|', ('company_id', '=', False), ('company_id', 'in', company_ids)]
+            </field>
+        </record>
+
+        <record id="approval_workflow_stage_company_rule" model="ir.rule">
+            <field name="name">Approval Stage: multi-company</field>
+            <field name="model_id" ref="model_approval_workflow_stage"/>
+            <field name="global" eval="True"/>
+            <field name="domain_force">
+                ['|', ('workflow_id.company_id', '=', False),
+                      ('workflow_id.company_id', 'in', company_ids)]
+            </field>
+        </record>
+
+        <record id="approval_workflow_transition_company_rule" model="ir.rule">
+            <field name="name">Approval Button: multi-company</field>
+            <field name="model_id" ref="model_approval_workflow_transition"/>
+            <field name="global" eval="True"/>
+            <field name="domain_force">
+                ['|', ('workflow_id.company_id', '=', False),
+                      ('workflow_id.company_id', 'in', company_ids)]
+            </field>
+        </record>
+
+        <record id="approval_workflow_line_company_rule" model="ir.rule">
+            <field name="name">Approval Level: multi-company</field>
+            <field name="model_id" ref="model_approval_workflow_line"/>
+            <field name="global" eval="True"/>
+            <field name="domain_force">
+                ['|', ('workflow_id.company_id', '=', False),
+                      ('workflow_id.company_id', 'in', company_ids)]
+            </field>
+        </record>
+
+        <!-- A decision being taken is the approver's own until they take it. The wizard
+             needs full rights to work at all, so ownership is what confines it; nothing
+             reads a row but the session that wrote it, and the transient vacuum clears
+             every user's rows elevated. Global, so it holds for administrators too. -->
+        <record id="approval_update_lines_own_rule" model="ir.rule">
+            <field name="name">Approval Decision: only your own</field>
+            <field name="model_id" ref="model_approval_update_lines"/>
+            <field name="global" eval="True"/>
+            <field name="domain_force">[('create_uid', '=', user.id)]</field>
+        </record>
+
+    </data>
 </odoo>

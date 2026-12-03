@@ -87,7 +87,9 @@ class ApprovalUpdateLines(models.TransientModel):
             'job_id': line.job_id.id,
             'level': line.level,
             'approved_user_id': self.env.user.id,
-            'approved_date': self.approved_date or fields.Datetime.now(),
+            # Stamped here, never taken from the caller: a decision is timed by the server
+            # that records it, not by whoever asks for it to be recorded.
+            'approved_date': fields.Datetime.now(),
             'note': self.note,
             'status': status,
         }

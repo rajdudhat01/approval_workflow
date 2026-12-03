@@ -1,7 +1,8 @@
 # -*- coding: utf-8 -*-
 from collections import defaultdict
 
-from odoo import api, fields, models
+from odoo import _, api, fields, models
+from odoo.exceptions import AccessError
 
 from .approval_workflow import APPROVAL_LEVELS
 
@@ -90,9 +91,17 @@ class ApprovalRecord(models.Model):
     # --- Taking an approval back --------------------------------------
     def action_remove_entry(self):
         """Take these approval steps back, as though they had never been given.
-        Deleting the step is the whole act; unlink below realigns the document."""
+        Deleting the step is the whole act; unlink below realigns the document.
+
+        The history is read-only to everybody, so taking a step back is elevated — and
+        checked here first, because a public method is callable by anyone who knows its
+        name, whatever the button on the screen is restricted to."""
+        if not self.env.user.has_group(
+                'anansi_approval_workflow.group_approval_manager'):
+            raise AccessError(_(
+                "Only an approval administrator may take an approval back."))
         documents = self._documents_in_play()
-        self.unlink()
+        self.sudo().unlink()
         if not self.env.context.get('awf_no_reload'):
             return {'type': 'ir.actions.client', 'tag': 'reload'}
         return len(documents)

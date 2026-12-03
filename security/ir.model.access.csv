@@ -8,6 +8,6 @@ access_approval_workflow_stage_manager,approval.workflow.stage.manager,model_app
 access_approval_workflow_transition_user,approval.workflow.transition.user,model_approval_workflow_transition,base.group_user,1,0,0,0
 access_approval_workflow_transition_manager,approval.workflow.transition.manager,model_approval_workflow_transition,group_approval_manager,1,1,1,1
 access_approval_record_user,approval.record.user,model_approval_record,base.group_user,1,0,0,0
-access_approval_record_manager,approval.record.manager,model_approval_record,group_approval_manager,1,1,1,1
+access_approval_record_manager,approval.record.manager,model_approval_record,group_approval_manager,1,0,0,0
 access_approval_update_lines_user,approval.update.lines.user,model_approval_update_lines,base.group_user,1,1,1,1
 access_ir_model_fields_approval_manager,ir.model.fields.approval.manager,base.model_ir_model_fields,group_approval_manager,1,0,0,0

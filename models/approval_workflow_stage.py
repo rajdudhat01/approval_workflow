@@ -170,9 +170,17 @@ class ApprovalWorkflowStage(models.Model):
         for stage in self:
             stage.level_count = len(stage.approval_line_ids)
 
+    @api.constrains('approve_by')
+    def _check_levels_still_name_somebody(self):
+        """Same reason as on the workflow: the levels read their method through here,
+        and a constraint on them does not see it change."""
+        self.approval_line_ids._check_the_level_names_somebody()
+        self.approval_line_ids._check_person_once_per_stage()
+
     @api.depends('is_approval', 'sequence', 'workflow_id.model_name',
                  'workflow_id.status_field',
                  'workflow_id.stage_ids.sequence',
+                 'workflow_id.stage_ids.stage_kind',
                  'workflow_id.stage_ids.native_method',
                  'workflow_id.stage_ids.fold')
     def _compute_placement_warning(self):
@@ -180,14 +188,12 @@ class ApprovalWorkflowStage(models.Model):
             stage.placement_warning = stage._placement_warning()
 
     def _placement_warning(self):
-        """Say so where an approval on this stage could never hold a document, because
-        the model reaches that status by itself. A warning, never a refusal."""
+        """Say so where an approval on this stage could never hold a document: because
+        nothing it could guard comes after it, or because the model reaches the statuses
+        that do by itself. A warning, never a refusal."""
         self.ensure_one()
         workflow = self.workflow_id
         if not self.is_approval or not workflow.model_name:
-            return False
-        if not workflow._status_is_derived(workflow.model_name,
-                                           workflow.status_field):
             return False
         ordered = list(self._ordered_stages())
         if self not in ordered:
@@ -196,6 +202,20 @@ class ApprovalWorkflowStage(models.Model):
             item for item in ordered[ordered.index(self) + 1:]
             if item.stage_kind == 'native' and not item.fold
         ]
+        # An approval guards the statuses that come after it. With none after it there
+        # is nothing to guard, whether the model works its status out or is told it.
+        if not ahead:
+            return _(
+                "%(stage)s is placed after every status a document can be moved into, "
+                "so no document will ever stop there and %(document)s will be confirmed "
+                "without approval.\n"
+                "Move it above the status it is meant to guard.",
+                stage=self.name,
+                document=self.env[workflow.model_name]._description,
+            )
+        if not workflow._status_is_derived(workflow.model_name,
+                                           workflow.status_field):
+            return False
         # The last status somebody has to press for: the only one a derived status
         # cannot arrive at on its own, so the only place an approval stops anything.
         pressed = next((item for item in reversed(ahead) if item.native_method), None)

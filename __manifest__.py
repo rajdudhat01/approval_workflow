@@ -1,7 +1,7 @@
 # -*- coding: utf-8 -*-
 {
     'name': 'Approval Workflow',
-    'version': '19.0.3.15.0',
+    'version': '19.0.3.24.0',
     'category': 'Extra Tools/Approvals',
     'summary': 'Design the stage flow and the approvals of any Odoo model',
     'author': 'Anansi Techsol',

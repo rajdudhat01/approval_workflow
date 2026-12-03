@@ -68,12 +68,19 @@
                                context="{'default_workflow_id': workflow_id}">
                             <list editable="bottom" string="Approval Levels">
                                 <field name="effective_approve_by" column_invisible="1"/>
+                                <!-- Carried so the two domains below can read them: a
+                                     field a domain names and the arch does not carry is
+                                     a field the web client never reads. -->
+                                <field name="allowed_approver_ids" column_invisible="1"/>
+                                <field name="allowed_job_ids" column_invisible="1"/>
                                 <field name="level" required="1"/>
                                 <field name="approve_by" placeholder="Same as the stage"
                                        optional="show"/>
                                 <field name="job_id"
+                                       domain="[('id', 'in', allowed_job_ids)]"
                                        invisible="(approve_by or parent.approve_by) == 'user'"/>
                                 <field name="user_ids" widget="many2many_tags"
+                                       domain="[('id', 'in', allowed_approver_ids)]"
                                        invisible="(approve_by or parent.approve_by) == 'job_position'"/>
                                 <field name="stage_ids" widget="many2many_tags"
                                        string="Also On" optional="hide" readonly="1"/>
@@ -224,6 +231,8 @@
                                        context="{'default_workflow_id': id}">
                                     <list editable="bottom" string="Approval Users">
                                         <field name="effective_approve_by" column_invisible="1"/>
+                                        <field name="allowed_approver_ids" column_invisible="1"/>
+                                        <field name="allowed_job_ids" column_invisible="1"/>
                                         <field name="stage_ids" required="1"
                                                widget="many2many_tags"
                                                options="{'no_create': True}"
@@ -231,8 +240,10 @@
                                         <!-- Read off the line and its parent: effective_approve_by
                                              resolves through the saved workflow, not the one on screen. -->
                                         <field name="user_ids" widget="many2many_tags"
+                                               domain="[('id', 'in', allowed_approver_ids)]"
                                                invisible="(approve_by or parent.approve_by) == 'job_position'"/>
                                         <field name="job_id"
+                                               domain="[('id', 'in', allowed_job_ids)]"
                                                invisible="(approve_by or parent.approve_by) == 'user'"/>
                                         <field name="level" required="1"/>
                                         <field name="approve_by" optional="hide"
