@@ -301,32 +301,38 @@ class ApprovalWorkflowTransition(models.Model):
 
     @api.model
     def _forget_drawn_forms(self):
-        """Let the forms be drawn again. Every button of a flow is a button of the
-        document's header, read off these rows as the form is composed and kept in the
-        template cache with it; a button added, renamed or deleted here is on the
-        documents only once that cache has let go of them."""
+        """Let the forms be drawn again: flow buttons are read off these rows as a form is
+        composed and cached with it, so an edit here shows only once that cache lets go."""
         self.env.registry.clear_cache('templates')
 
     # --- Availability --------------------------------------------------
+    def _allows(self, user):
+        """Whether Allowed Groups admits ``user``; left empty it admits everyone. all_group_ids
+        carries the implied groups, so granting a parent group is enough."""
+        self.ensure_one()
+        return not self.group_ids or bool(self.group_ids & user.all_group_ids)
+
+    def _check_any_allows(self, user):
+        """Allowed Groups is a rule on the decision, not only on the button: a stage
+        whose buttons of one kind all bar the user offers them no such decision."""
+        if not self or self.filtered(lambda item: item._allows(user)):
+            return
+        raise ValidationError(_(
+            "%(button)s is reserved for %(groups)s.",
+            button=self[0].name,
+            groups=', '.join(self.group_ids.mapped('full_name')),
+        ))
+
     def _is_available(self, document):
         """Whether ``document`` should show this button to the acting user right now."""
         self.ensure_one()
-        # all_group_ids carries the implied groups too, so granting a parent group is
-        # enough, and it works for groups created in the interface.
-        if self.group_ids and not (self.group_ids & document.env.user.all_group_ids):
+        if not self._allows(document.env.user):
             return False
         waiting = document.approva_state == 'pending'
         if self.trigger in DECISIONS:
             # Only the approvers of the level the document waits on may decide.
             return waiting and document.user_approve_boolean
-        # A plain move must not be a way past an approval that is still running.
-        return not waiting
+        # A plain move must not be a way past an approval that is still running, nor a
+        # way around one the document has yet to be given.
+        return not waiting and not document._approval_skips_a_stage(self.next_stage_id)
 
-    def _button_payload(self):
-        self.ensure_one()
-        return {
-            'id': self.id,
-            'name': self.name,
-            'trigger': self.trigger,
-            'style': self.button_style,
-        }

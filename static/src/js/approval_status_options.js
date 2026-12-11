@@ -10,8 +10,7 @@ const STAGE_KEY = "awf-stage-";
 
 /**
  * The flow this control draws, or null where it draws none: the rows the server worked
- * out in `approval_status_options`, once it is this control's own field they belong to.
- * A form drawing a second status of its own keeps its own list on that one.
+ * out in `approval_status_options`, once they belong to this control's own field.
  */
 function flowOf(control) {
     const flow = control.props.record.data[FLOW_FIELD];
@@ -25,19 +24,11 @@ function isFlowStage(value) {
     return typeof value === "string" && value.startsWith(STAGE_KEY);
 }
 
-// Each of these is built afresh for every prototype it is put on, because `patch` makes
-// the object it is given the skeleton `super` resolves through. One object handed to two
-// prototypes therefore ends up resolving `super` through whichever was patched last —
-// which, for a control and the control it derives from, is the patched property itself,
-// and the form dies of infinite recursion the moment it draws.
+// Built afresh per prototype: `patch` makes the given object the skeleton `super` resolves
+// through, so sharing one between a control and its parent recurses infinitely when drawn.
 
-// What a control that writes its own list of statuses draws instead: the stages of the
-// configured flow, the document's own statuses and the flow's own together, in flow
-// order. Put on every such control, because each of them writes its own.
-//
-// Odoo's Task pill is why this exists. `ProjectTaskStateSelection.options` spells the
-// six states out, drops Waiting from the list outright, offers nothing but Cancelled
-// and Done once a task is Waiting, and can know nothing of a stage somebody configured.
+// What a control writing its own list of statuses draws instead: the flow's stages in
+// order. Needed because Odoo's Task pill spells its six states out and hides Waiting.
 const listing = () => ({
     get options() {
         const flow = flowOf(this);
@@ -99,10 +90,8 @@ const engine = () => ({
         const flow = flowOf(this);
         const row = flow?.values.find((item) => item.value === value);
         if (row?.transition) {
-            // A row the flow leads to is taken by the flow, so the same thing happens as
-            // when the header button is pressed: the approval is recorded, and a step
-            // that asks a decision opens its wizard. Before the refusal below, because a
-            // step that clears an approval is how a status behind one is reached.
+            // A row the flow leads to is taken by the flow, exactly as the header button is.
+            // Before the refusal below: clearing an approval is how a status behind one is reached.
             return this.pressFlowStep(row.transition);
         }
         if (row?.blocked) {
@@ -123,9 +112,8 @@ const engine = () => ({
 
     async pressFlowStep(transitionId) {
         const record = this.props.record;
-        // The engine reads the document back from the database, so anything still being
-        // edited has to land there first; and the call travels the same road as a button
-        // written into the arch, because that is what completes the action it hands back.
+        // The engine reads the document back from the database, so pending edits must land
+        // first; the call takes the same road as a button in the arch, which completes it.
         if (!(await record.save())) {
             return;
         }

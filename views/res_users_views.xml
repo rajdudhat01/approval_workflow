@@ -1,0 +1,44 @@
+<?xml version="1.0" encoding="utf-8"?>
+<odoo>
+    <data>
+
+        <record id="view_users_form_approval_delegate" model="ir.ui.view">
+            <field name="name">res.users.form.approval.delegate</field>
+            <field name="model">res.users</field>
+            <field name="inherit_id" ref="base.view_users_form"/>
+            <field name="arch" type="xml">
+                <xpath expr="//group[@name='other_preferences']" position="inside">
+                    <field name="approval_delegate_active" invisible="1"/>
+                    <field name="approval_time_off_installed" invisible="1"/>
+                    <field name="approval_delegate_id" options="{'no_create': True}"
+                           invisible="not approval_time_off_installed"
+                           placeholder="Nobody — approvals wait for this user"/>
+                    <div class="text-muted" colspan="2"
+                         invisible="not approval_time_off_installed
+                                    or not approval_delegate_id or approval_delegate_active">
+                        Named, but not standing in: this user is not away today — no
+                        Time Off, or Out of Office dates that do not cover today.
+                    </div>
+                </xpath>
+            </field>
+        </record>
+
+        <!-- The same field where a user keeps their own settings: being away is theirs
+             to say, and an administrator should not have to be found for it. -->
+        <record id="view_users_form_simple_modif_approval_delegate" model="ir.ui.view">
+            <field name="name">res.users.preferences.form.approval.delegate</field>
+            <field name="model">res.users</field>
+            <field name="inherit_id" ref="base.view_users_form_simple_modif"/>
+            <field name="arch" type="xml">
+                <xpath expr="//group[@name='other_preferences']" position="inside">
+                    <field name="approval_time_off_installed" invisible="1"/>
+                    <field name="approval_delegate_id" readonly="0"
+                           options="{'no_create': True}"
+                           invisible="not approval_time_off_installed"
+                           placeholder="Nobody — approvals wait for you"/>
+                </xpath>
+            </field>
+        </record>
+
+    </data>
+</odoo>

@@ -60,6 +60,8 @@
                             <field name="is_approval"/>
                             <field name="approve_by" invisible="not is_approval"
                                    placeholder="Same as the workflow"/>
+                            <field name="decided_by" invisible="not is_approval"
+                                   placeholder="Same as the workflow"/>
                             <field name="schedule_activity" invisible="not is_approval"/>
                             <field name="block_self_approval" invisible="not is_approval"/>
                             <field name="run_action_as" invisible="not is_approval"/>
@@ -68,13 +70,14 @@
                                context="{'default_workflow_id': workflow_id}">
                             <list editable="bottom" string="Approval Levels">
                                 <field name="effective_approve_by" column_invisible="1"/>
-                                <!-- Carried so the two domains below can read them: a
-                                     field a domain names and the arch does not carry is
-                                     a field the web client never reads. -->
+                                <!-- Carried so the two domains below can read them: a field a
+                                     domain names and the arch omits is never read. -->
                                 <field name="allowed_approver_ids" column_invisible="1"/>
                                 <field name="allowed_job_ids" column_invisible="1"/>
                                 <field name="level" required="1"/>
                                 <field name="approve_by" placeholder="Same as the stage"
+                                       optional="show"/>
+                                <field name="decided_by" placeholder="Same as the stage"
                                        optional="show"/>
                                 <field name="job_id"
                                        domain="[('id', 'in', allowed_job_ids)]"
@@ -194,15 +197,22 @@
                                        options="{'model': 'model_name', 'in_dialog': True}"
                                        invisible="not model_name"/>
                                 <field name="status_bar" invisible="not model_name"/>
+                                <field name="available_recheck_field_ids" invisible="1"/>
+                                <field name="recheck_field_ids" widget="many2many_tags"
+                                       invisible="not model_name"
+                                       options="{'no_create': True, 'no_open': True}"
+                                       placeholder="Partner, lines and total"/>
                             </group>
                             <group>
                                 <field name="approve_by" required="1" widget="radio"/>
+                                <field name="decided_by" required="1" widget="radio"/>
                                 <field name="after_approval" required="1" widget="radio"/>
                                 <field name="confirm_transition_options" invisible="1"/>
                                 <field name="confirm_transition_id"
                                        invisible="after_approval != 'automatic'"
                                        required="after_approval == 'automatic'"
                                        options="{'no_create': True, 'no_open': True}"/>
+                                <field name="email_notification"/>
                                 <field name="company_id" groups="base.group_multi_company"
                                        options="{'no_create': True}"
                                        placeholder="Every company"/>
@@ -247,6 +257,8 @@
                                                invisible="(approve_by or parent.approve_by) == 'user'"/>
                                         <field name="level" required="1"/>
                                         <field name="approve_by" optional="hide"
+                                               placeholder="Same as the stage"/>
+                                        <field name="decided_by" optional="hide"
                                                placeholder="Same as the stage"/>
                                     </list>
                                 </field>
@@ -369,6 +381,7 @@
                     <field name="approval_stage_count" string="Approval Stages"/>
                     <field name="flow_summary" optional="show"/>
                     <field name="approve_by" optional="hide"/>
+                    <field name="decided_by" optional="hide"/>
                     <field name="active" optional="hide"/>
                 </list>
             </field>

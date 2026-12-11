@@ -45,19 +45,23 @@ ENGINE_FIELDS = (
     'approval_custom_stage_id',
     'approval_parked_state',
     'approval_user_ids',
+    'approval_submitted_uid',
 )
+
+# The one engine field an approval administrator fills in by hand: check_user offers
+# them the approvers of a document. The verdict is never theirs to write.
+MANAGER_FIELDS = ('approval_user_ids',)
 
 ENGINE_INITIAL_VALUES = {
     'approva_state': ('draft', False),
     'level_val': (0, False),
     'approval_custom_stage_id': (False,),
     'approval_parked_state': (False, ''),
+    'approval_submitted_uid': (False,),
 }
 
-# Context flag the engine sets on its own writes to those fields, and the value that
-# proves the flag is the engine's own. A caller supplies the context of every call it
-# makes, so a key alone proves nothing: only this process can produce the value, and it
-# never leaves the server, so a client cannot pass itself off as the engine.
+# Context flag the engine sets on its own writes, and the value proving it is the
+# engine's: only this process can produce it, and it never leaves the server.
 ENGINE_CONTEXT = 'approval_engine'
 ENGINE_TOKEN = secrets.token_urlsafe(24)
 
@@ -69,19 +73,16 @@ WATCH_CONTEXT = 'approval_watching'
 # Part of the view cache key, since the two readings are two different forms.
 RAW_VIEW = 'awf_raw_view'
 
-# What a stage of the flow's own is called in the list the document's status control
-# draws: a key no selection value can be, so nothing reads one for the other. The
-# browser knows the same string.
+# What a stage of the flow's own is called in the document's status control: a key no
+# selection value can be. The browser knows the same string.
 STAGE_KEY = 'awf-stage-'
 
-# Marks a scheduler raising and confirming a document in the same run, so the module's
-# own scheduler overrides can leave the gated ones alone. It is a label for that code
-# to read, never a licence: it does not let anything past the gate.
+# Marks a scheduler raising and confirming in one run, so the module's own overrides
+# can leave gated documents alone. A label, never a licence past the gate.
 SCHEDULER_CONTEXT = 'approval_scheduler_confirm'
 
-# The document a transition is being applied to, while its model action runs, so the
-# gate can tell it from the ones that action drags along with it. Paired with the
-# engine's token, because the key alone is something any caller could send.
+# The document a transition is being applied to while its model action runs, so the
+# gate can tell it from the ones dragged along. Paired with the engine's token.
 ACTING_CONTEXT = 'awf_acting_document'
 
 # Documents already carried along by another document's action in this transaction,
@@ -165,11 +166,8 @@ def offer_models(registry):
 
 
 def engine_field_names(env):
-    """Every field the engine gives a model, read off the mixin that gives them rather
-    than listed by hand, so a field added to the mixin is never left behind.
-
-    display_name is left out on purpose: the mixin only restates a field the model
-    already has of its own, and removing it would take the model's own with it."""
+    """Every field the engine gives a model, read off the mixin rather than listed by hand.
+    display_name is left out: the mixin only restates one the model already has of its own."""
     return [
         name for name in env[MIXIN]._fields
         if name not in models.MAGIC_COLUMNS and name not in ('id', 'display_name')
@@ -248,9 +246,8 @@ def configured_model_names(registry):
 
 
 def _domain_field_names(domain):
-    """The fields an Applies To domain is read against: its quoted words, each cut at
-    the first dot. Whatever is not a field of the document is dropped by the caller,
-    which is what takes the quoted *values* of the domain back out again."""
+    """The fields an Applies To domain is read against: its quoted words, each cut at the
+    first dot. The caller drops whatever is not a field, which takes the values back out."""
     return {
         word.split('.')[0]
         for word in re.findall(r"""['"]([^'"]+)['"]""", domain or '')
@@ -277,9 +274,8 @@ def domain_paths(domain, prefix=''):
 
 
 def applies_to_fields(registry):
-    """Which fields each model's Applies To domains are read against, read on a cursor
-    of its own before the registry is, exactly as the model names are. It is what lets
-    a document work its workflow out again the moment one of those fields changes."""
+    """Which fields each model's Applies To is read against, on a cursor of its own before
+    the registry. It lets a document rework its workflow the moment one of them changes."""
     from odoo.sql_db import db_connect  # noqa: PLC0415
 
     cached = getattr(registry, '_awf_applies_to', None)
@@ -324,9 +320,8 @@ def approval_models(registry):
 
 
 def key_model_names(registry):
-    """The models some workflow's Applies To keys its documents on: for every configured
-    domain, the models the fields it names point at. Worked out against the registry in
-    hand, so a model not loaded yet simply is not one yet — the next load asks again."""
+    """The models some Applies To keys its documents on. Worked out against the registry in
+    hand, so a model not loaded yet simply is not one yet; the next load asks again."""
     names = set()
     for model_name, domain in configured_domains(registry).items():
         model = registry.models.get(model_name)
@@ -477,9 +472,8 @@ _child_definitions = {}
 
 
 def child_links(registry):
-    """For every line model of a document a workflow is configured for, the documents
-    it belongs to: {line model: {(document model, field on the line), ...}}. Only lines
-    tied back to their document by a plain Many2one, as Order Lines are."""
+    """For every line model of a document a workflow drives, the documents it belongs to.
+    Only lines tied back by a plain Many2one, as Order Lines are."""
     links = {}
     for parent in configured_model_names(registry):
         if parent in EXCLUDED_MODELS or parent not in registry.models:
@@ -551,6 +545,11 @@ class ApprovalWorkflowMixin(models.AbstractModel):
         'res.users', column1='doc_id', column2='user_id',
         string="Approval Users", copy=False,
     )
+    approval_submitted_uid = fields.Many2one(
+        'res.users', string="Sent For Approval By", copy=False, readonly=True,
+        help="Who last sent this document for approval. Barred from approving it "
+             "where the stage says the requester cannot.",
+    )
     approval_level_ids = fields.One2many(
         'approval.record', string="Approval Levels", compute='_compute_approval_level_ids',
     )
@@ -562,6 +561,11 @@ class ApprovalWorkflowMixin(models.AbstractModel):
     )
     approval_workflow_id = fields.Many2one(
         'approval.workflow', string="Workflow", compute='_compute_approval_workflow_id',
+    )
+    approval_workflow_ref = fields.Integer(
+        string="Workflow Id", compute='_compute_approval_workflow_id',
+        # The flow bar narrows its stages on this rather than on the workflow itself,
+        # so the screen never has to read the configuration to draw the document.
     )
     # Named for the custom stages it once held; it now holds whichever stage the flow
     # placed the document on. The name is kept so no database has to be rewritten.
@@ -707,7 +711,7 @@ class ApprovalWorkflowMixin(models.AbstractModel):
             return named
         # Named if it can be: asking a workflow that is not there for the stage's
         # name would raise out of the explanation rather than give it.
-        flow = self.approval_workflow_id
+        flow = self._approval_flow()
         stage = (flow._stage_for_native(key) if flow
                  else self.env['approval.workflow.stage'])
         raise ValidationError(_(
@@ -718,7 +722,7 @@ class ApprovalWorkflowMixin(models.AbstractModel):
             document=self.display_name,
             stage=stage.name or key,
             field=field.string or field.name,
-            workflow=self.approval_workflow_id.display_name,
+            workflow=self._approval_flow().display_name,
         ))
 
     def _approval_status_domain(self, field):
@@ -789,14 +793,15 @@ class ApprovalWorkflowMixin(models.AbstractModel):
     # --- CRUD ----------------------------------------------------------
     @api.model
     def _approval_guard_fields(self, vals):
-        """Refuse a hand-written change to the fields the approval is kept in: they
-        belong to the engine and to an approval administrator, nobody else."""
+        """Refuse a hand-written change to the fields the approval is kept in. An approval
+        administrator picks who approves; whether it was approved is the flow's to say."""
         if self.env.su or self._approval_engine_call():
             return
         touched = [name for name in ENGINE_FIELDS if name in vals]
+        if touched and self.env.user.has_group(
+                'anansi_approval_workflow.group_approval_manager'):
+            touched = [name for name in touched if name not in MANAGER_FIELDS]
         if not touched:
-            return
-        if self.env.user.has_group('anansi_approval_workflow.group_approval_manager'):
             return
         labels = ', '.join(sorted(
             self._fields[name].string or name for name in touched
@@ -834,15 +839,10 @@ class ApprovalWorkflowMixin(models.AbstractModel):
         return records
 
     def _approval_fix_created_status(self):
-        """Put back a document created past an approval it never cleared.
-
-        A status is not a field a document may simply be given: an approval stage
-        standing before it is a condition of being there at all. One created beyond
-        such a stage starts its flow again from the beginning, and goes up for approval
-        from there like every other document, rather than being refused — a migration
-        of old records is a fair thing to do, and losing the import is not the answer."""
+        """Put back a document created past an approval it never cleared: it starts its flow
+        again and goes up for approval, rather than being refused and losing the import."""
         for rec in self:
-            workflow = rec.approval_workflow_id
+            workflow = rec._approval_flow()
             field = rec._approval_status_field()
             if not workflow or not field:
                 continue
@@ -881,15 +881,23 @@ class ApprovalWorkflowMixin(models.AbstractModel):
         """Gate the document's own status, whichever road the change came in by.
         A move no further forward than where it stands sends it back to the start."""
         self._approval_guard_fields(vals)
-        watch = self._approval_watch_start() if set(vals) - set(ENGINE_FIELDS) else {}
+        material = bool(set(vals) - set(ENGINE_FIELDS))
+        watch = self._approval_watch_start() if material else {}
+        # Read before the change, so only a breach this change opens is refused and one
+        # the document already stood in is left alone.
+        breached = self._approval_breaches() if material else set()
         rewind = self.browse()
         field = self._approval_status_field() if self._approval_watched() else False
         status = self._approval_status_key(vals.get(field)) if field in vals else False
         if status:
-            carried = self.filtered(lambda rec: rec._approval_moves_on(status))
+            # Only where the status really changes: saving a form sends every field, and writing
+            # a document its own status back is not a move anywhere.
+            moved = self.filtered(lambda rec: rec._approval_status() != status)
+            carried = moved.filtered(lambda rec: rec._approval_moves_on(status))
             carried._check_approval(target_state=status)
-            rewind = (self - carried).filtered(
-                lambda rec: rec.approval_enabled and rec.approva_state != 'draft',
+            rewind = (moved - carried).filtered(
+                lambda rec: rec.approva_state != 'draft'
+                and rec._approval_steps_back(status),
             )
         # A document whose Applies To fields change can land under another workflow,
         # and an approval given under the one it is leaving does not come with it.
@@ -919,13 +927,112 @@ class ApprovalWorkflowMixin(models.AbstractModel):
             rewind._approval_reset()
         if watch:
             self._approval_watch_finish(watch, already_reset=rewind)
+        self._approval_refuse_new_breach(breached, watch)
+        if 'approval_user_ids' in vals and not self._approval_engine_call():
+            self._approval_guard_hand_picked()
         return res
+
+    def _approval_cannot_open(self, users):
+        """Which of ``users`` cannot so much as read this document: being able to decide starts
+        with being able to see what is being decided."""
+        self.ensure_one()
+        blind = self.env['res.users']
+        for user in users:
+            try:
+                self.with_user(user).check_access('read')
+            except AccessError:
+                blind |= user
+        return blind
+
+    def _approval_guard_hand_picked(self):
+        """An approver list set by hand is still subject to the stage's own rule: it is the
+        document's rule, not a default the engine applies only when it fills the list itself."""
+        for rec in self:
+            blind = rec._approval_cannot_open(rec.approval_user_ids)
+            if blind:
+                raise ValidationError(_(
+                    "%(users)s cannot open %(document)s, so naming them an approver "
+                    "would leave it waiting on a decision they can never take.\n"
+                    "Give them access to it, or name somebody else.",
+                    users=', '.join(blind.mapped('name')),
+                    document=rec.display_name,
+                ))
+            stage = rec.approval_stage_id
+            if not stage or not stage.is_approval:
+                continue
+            line = stage._line_for_level(rec.level_val or 1) or stage._first_line()
+            if not line:
+                continue
+            barred = line._self_approvers(rec, stage) & rec.approval_user_ids
+            if barred:
+                raise ValidationError(_(
+                    "%(users)s raised or sent %(document)s, and %(stage)s does not let "
+                    "them approve it.\nTake them off the approvers, or turn off "
+                    "Requester Cannot Approve on the stage.",
+                    users=', '.join(barred.mapped('name')),
+                    document=rec.display_name, stage=stage.name,
+                ))
+        return True
+
+    # --- Changed into a workflow it has already gone past ----------------
+    def _approval_stages_passed(self):
+        """The approval stages the document's own status stands past, whether or not it
+        was ever given them."""
+        self.ensure_one()
+        empty = self.env['approval.workflow.stage']
+        workflow = self._approval_flow()
+        if not workflow or self._approval_gate_skipped():
+            return empty
+        stage = workflow._stage_for_native(self._approval_status())
+        ordered = list(workflow._ordered_stages())
+        # A status the flow has no place in its order for — an abandonment, or one kept
+        # off the document's own bar — is not somewhere an approval was gone by.
+        if not stage or stage.fold or stage not in ordered:
+            return empty
+        return empty.browse([
+            item.id for item in ordered[:ordered.index(stage)] if item._applies_to()
+        ])
+
+    def _approval_breach(self):
+        """The approval stages this document stands past without having been given them. Asked
+        of a document holding no approval; one that holds one is answered by the watch instead."""
+        self.ensure_one()
+        if not self.approval_enabled or self.approva_state not in (False, 'draft'):
+            return self.env['approval.workflow.stage']
+        return self._approval_stages_passed() - self._approval_satisfied_stages()
+
+    def _approval_breaches(self):
+        """Which of these documents already stand past an approval they never had."""
+        if self._approval_engine_call() or not self.ids:
+            return set()
+        return {rec.id for rec in self if rec._approval_breach()}
+
+    def _approval_refuse_new_breach(self, breached, watch):
+        """Refuse a change that carries a document under a workflow whose approval it
+        has already gone past: outside the flow when it went by is not approved."""
+        if self._approval_engine_call():
+            return True
+        asking = self - self.browse(list(watch or ()))
+        # Read afresh rather than off the cache: which workflow a document falls under is
+        # computed, and on some models the change just made has not reached it yet.
+        asking.invalidate_recordset(['approval_workflow_id', 'approval_enabled'])
+        for rec in asking:
+            if rec.id in breached:
+                continue
+            blocking = rec._approval_breach()
+            if blocking:
+                raise ValidationError(_(
+                    "%(document)s now has to pass %(stages)s, which it has already "
+                    "gone by unapproved. Undo the change, or have it approved first.",
+                    document=rec.display_name,
+                    stages=', '.join(blocking.mapped('name')),
+                ))
+        return True
 
     # --- Re-approval when the Applies To values change -------------------
     def _approval_change_window(self):
-        """Whether a change to this document's Applies To values affects its approval:
-        while it waits on an approval stage, or stands on the stage its Approve button
-        leads to. Once the flow has moved it further, e.g. a confirmed order, never."""
+        """Whether a change to the Applies To values affects the approval: while it waits, or
+        stands where Approve led it. Once the flow has moved it further, never."""
         self.ensure_one()
         if self.approva_state not in ('pending', 'approved'):
             return False
@@ -934,7 +1041,7 @@ class ApprovalWorkflowMixin(models.AbstractModel):
             return False
         if stage.is_approval:
             return True
-        approval_stages = stage.workflow_id.stage_ids.filtered('is_approval')
+        approval_stages = stage.workflow_id.sudo().stage_ids.filtered('is_approval')
         reached_by_approval = self.env['approval.workflow.stage'].union(*(
             item._transitions_of_kind('approve').next_stage_id for item in approval_stages
         ))
@@ -949,13 +1056,12 @@ class ApprovalWorkflowMixin(models.AbstractModel):
         return value
 
     def _approval_condition_values(self, workflow):
-        """The values this document holds for every field path `workflow`'s Applies To
-        reads: a plain value for a field of its own, and one value per line for a path
-        through its lines, so a line added or removed counts as a change."""
+        """The values this document holds for every watched field path: a plain value for its
+        own fields, one per line for a path through its lines, so a line edit counts."""
         self.ensure_one()
         rec = self.sudo()
         values = {}
-        for path in domain_paths(workflow._applies_to()):
+        for path in workflow._recheck_paths(self):
             names = path.split('.')
             try:
                 if len(names) == 1:
@@ -980,7 +1086,7 @@ class ApprovalWorkflowMixin(models.AbstractModel):
         for rec in self:
             if not rec.id or not rec._approval_change_window():
                 continue
-            workflow = rec.approval_workflow_id
+            workflow = rec._approval_flow()
             if workflow:
                 watch[rec.id] = (workflow, rec._approval_condition_values(workflow))
         return watch
@@ -1007,10 +1113,8 @@ class ApprovalWorkflowMixin(models.AbstractModel):
         return "%s (%s → %s)" % (label, old, new)
 
     def _approval_watch_finish(self, watch, already_reset=None):
-        """After a change: a document whose Applies To values moved and still meets its
-        workflow is sent back to be approved again; one that no longer meets it has its
-        approval cleared. Nothing is done while nobody has approved anything yet and the
-        document still meets the workflow."""
+        """After a change: a document that moved and still meets its workflow goes up for
+        approval again; one that no longer meets it has its approval cleared."""
         already_reset = already_reset or self.browse()
         to_reset = self.browse()
         notes = []
@@ -1027,12 +1131,23 @@ class ApprovalWorkflowMixin(models.AbstractModel):
             )
             if still_applies and not approved:
                 continue
-            if rec not in already_reset:
-                to_reset |= rec
             changes = ', '.join(
                 rec._approval_describe_change(path, before[path], after.get(path))
                 for path in changed
             )
+            # Resetting only answers while the document still waits. Once the approval carried it
+            # onward, clearing it would leave it where it was never cleared to be: refuse instead.
+            passed = rec._approval_stages_passed() if still_applies else None
+            if passed:
+                raise ValidationError(_(
+                    "%(changes)s changed on %(document)s, which the approval it was "
+                    "given has already carried past %(stages)s. Undo the change, or "
+                    "take the document back before changing it.",
+                    changes=changes, document=rec.display_name,
+                    stages=', '.join(passed.mapped('name')),
+                ))
+            if rec not in already_reset:
+                to_reset |= rec
             if still_applies:
                 body = _(
                     "%(changes)s changed after approval. The approval has been reset: "
@@ -1062,7 +1177,7 @@ class ApprovalWorkflowMixin(models.AbstractModel):
             return
         for rec in self.filtered('approval_enabled'):
             status = rec._approval_status()
-            target = rec.approval_workflow_id._stage_for_native(status)
+            target = rec._approval_flow()._stage_for_native(status)
             if target and not target.fold:
                 rec._check_approval(target_state=status)
 
@@ -1103,12 +1218,8 @@ class ApprovalWorkflowMixin(models.AbstractModel):
 
     @api.model
     def _approval_workflow_depends(self):
-        """The fields this model's Applies To domains are read against, so that picking
-        a Project — or whatever else a domain names — works the workflow out again
-        without the document having to be reloaded.
-
-        Only the model's own fields, and only the first segment of a path: a name the
-        registry cannot resolve would stop it setting up at all."""
+        """The fields this model's Applies To is read against, so picking a Project reworks the
+        workflow without a reload. Own fields only, first path segment only."""
         return tuple(sorted(
             name for name in applies_to_fields(self.env.registry).get(self._name, ())
             if name in self._fields
@@ -1121,12 +1232,19 @@ class ApprovalWorkflowMixin(models.AbstractModel):
         Asked per record, off a shortlist cached per (model, company)."""
         workflow_model = self.env['approval.workflow']
         for rec in self:
-            rec.approval_workflow_id = workflow_model._workflow_for(rec)
+            workflow = workflow_model._workflow_for(rec)
+            rec.approval_workflow_id = workflow
+            rec.approval_workflow_ref = workflow.id
+
+    def _approval_flow(self):
+        """The workflow driving this document, read as the engine. Which flow governs a
+        document is settled the same for every reader; the configuration is not theirs."""
+        return self.approval_workflow_id.sudo()
 
     @api.depends('approval_workflow_id')
     def _compute_approval_enabled(self):
         for rec in self:
-            workflow = rec.approval_workflow_id
+            workflow = rec._approval_flow()
             rec.approval_enabled = bool(workflow and workflow.stage_ids)
 
     @api.depends(lambda self: tuple(self._approval_status_candidates()) + (
@@ -1136,14 +1254,17 @@ class ApprovalWorkflowMixin(models.AbstractModel):
         """Where the flow last placed the document, else its own status. The placing
         counts only while the document has not moved natively underneath it."""
         for rec in self:
-            workflow = rec.approval_workflow_id
+            workflow = rec._approval_flow()
             if not workflow:
                 rec.approval_stage_id = False
                 continue
             parked = rec.approval_custom_stage_id
             status = rec._approval_status()
+            # A stage standing for a status of the document's own holds it only while it really
+            # has that status: an action that did not deliver it leaves the document where it was.
             if (parked and parked.workflow_id == workflow
-                    and rec.approval_parked_state == status):
+                    and rec.approval_parked_state == status
+                    and (not parked.native_value or parked.native_value == status)):
                 rec.approval_stage_id = parked
             else:
                 rec.approval_stage_id = (
@@ -1151,17 +1272,10 @@ class ApprovalWorkflowMixin(models.AbstractModel):
                 )
 
     def _approval_first_stage(self):
-        """Where a document stands before the flow has ever placed it: nowhere while the
-        flow runs on a status of the document's own, the flow's own first stage where it
-        does not.
-
-        A flow no stage of which stands for a status of the model is a flow running
-        *beside* the document's status rather than on it — a Task approved in Manager
-        Approval → Final Approval while its project's own stages carry it from New to
-        Done. It has nothing to read the document's position off, so it starts at its
-        own beginning, exactly as it does for a model with no status at all."""
+        """Where a document stands before the flow ever placed it: nowhere while the flow runs
+        on a status of its own, the flow's own first stage where it does not."""
         self.ensure_one()
-        workflow = self.approval_workflow_id
+        workflow = self._approval_flow()
         if not workflow:
             return self.env['approval.workflow.stage']
         if self._approval_status_field() and any(workflow.stage_ids.mapped('native_value')):
@@ -1195,22 +1309,10 @@ class ApprovalWorkflowMixin(models.AbstractModel):
             rec.approval_status_options = rec._approval_flow_statuses()
 
     def _approval_flow_statuses(self):
-        """Every stage of the configured flow as a row of the document's own status
-        control: the document's own statuses under their own names, the flow's stages
-        of its own under theirs, all of them in flow order, and against each one the
-        button that leads there where the flow offers one from where the document
-        stands.
-
-        This is what that control offers once a flow drives the document, in place of
-        the list it was written with. Odoo's Task pill spells its six states out, never
-        offers Waiting, and can know nothing of a stage somebody configured; the flow
-        knows all of it. Empty for a status kept in a many2one, whose control reads its
-        list off the comodel and already shows whatever is configured there.
-
-        The field is named alongside the rows, so a form drawing a second status of its
-        own — a Kanban state beside a State — is left with its own list on that one."""
+        """Every stage of the flow as a row of the document's own status control, in flow order,
+        each with the button leading there. Empty for a many2one, which reads its own list."""
         self.ensure_one()
-        workflow = self.approval_workflow_id
+        workflow = self._approval_flow()
         name = self._approval_status_field()
         field = self._fields.get(name) if name else None
         if not self.approval_enabled or not workflow or field is None:
@@ -1233,9 +1335,8 @@ class ApprovalWorkflowMixin(models.AbstractModel):
                 seen.add(native)
             key = native or '%s%s' % (STAGE_KEY, stage.id)
             if not native and stage == standing_on:
-                # Where the flow has parked the document on a stage of its own, that is
-                # where the control says it is: the document's own status is somewhere
-                # it was left behind, and saying that would be saying the wrong thing.
+                # Where the flow parked the document on a stage of its own, that is what the control
+                # says: its own status is somewhere it was left behind.
                 current = key
             rows.append({
                 'value': key,
@@ -1255,13 +1356,8 @@ class ApprovalWorkflowMixin(models.AbstractModel):
         return {'field': name, 'current': current, 'values': rows}
 
     def _approval_status_refusal(self, status):
-        """Why the engine would refuse to put this document into `status`, in the words
-        it would refuse in, or False where it would not refuse at all.
-
-        Asked exactly as the write asks it — a move no further forward than where the
-        document stands is not a move the gate judges, which is what lets a document be
-        cancelled out of the middle of a flow — so the control offers precisely what a
-        save would accept, and a status it would refuse is never quietly shown as set."""
+        """Why the engine would refuse to put this document into `status`, or False where it
+        would not. Asked as the write asks it, so the control offers what a save accepts."""
         self.ensure_one()
         if not self._approval_moves_on(status) or self._approval_gate_skipped():
             return False
@@ -1276,10 +1372,8 @@ class ApprovalWorkflowMixin(models.AbstractModel):
 
     @api.depends('approval_enabled', 'approval_stage_id', 'approva_state')
     def _compute_approval_status_label(self):
-        """The approval in one line, for the header of a document whose own status bar
-        stayed on its form. Empty whenever that bar already says the whole of it: a
-        native stage is the document's own status under another name, and a document
-        nobody has been asked about yet is not waiting for anything."""
+        """The approval in one line, for a document whose own status bar stayed on its form.
+        Empty whenever that bar already says the whole of it."""
         states = dict(self._fields['approva_state']._description_selection(self.env))
         for rec in self:
             stage = rec.approval_stage_id
@@ -1316,22 +1410,13 @@ class ApprovalWorkflowMixin(models.AbstractModel):
 
     @api.model
     def _approval_automatic(self):
-        """Whether the documents moving right now are the module loader's, which runs
-        before anybody can have approved anything.
-
-        A cron and a scheduler are deliberately not here. They are the server acting,
-        but they are not an approver, and an approval nobody gave is not given by the
-        fact that a machine asked. Automation that reaches a gated document is refused
-        like anybody else; the module's own scheduler overrides read SCHEDULER_CONTEXT
-        and leave those documents alone before it comes to that."""
+        """Whether the documents moving now are the module loader's. A cron is deliberately not
+        here: the server acting is not an approver, and is refused like anybody else."""
         return bool(self.env.registry._init)
 
     def _approval_gate_skipped(self):
-        """Whether this particular move past the gate is not a person's to make: the
-        module loading, or a document only carried along by another's action.
-
-        Everything but the loader has to prove it is the engine, because the context a
-        caller sends is the caller's to write and so proves nothing on its own."""
+        """Whether this move past the gate is not a person's to make: the loader, or a document
+        carried along by another's action. All but the loader must prove they are the engine."""
         self.ensure_one()
         if self._approval_automatic():
             return True
@@ -1354,13 +1439,32 @@ class ApprovalWorkflowMixin(models.AbstractModel):
         self.ensure_one()
         if not self.approval_enabled:
             return False
-        workflow = self.approval_workflow_id
+        workflow = self._approval_flow()
         ordered = list(workflow._ordered_stages())
         target = workflow._stage_for_native(state)
         if not target or target.fold or target not in ordered:
             return False
         current = self.approval_stage_id
         return ordered.index(target) > (
+            ordered.index(current) if current in ordered else -1
+        )
+
+    def _approval_steps_back(self, state):
+        """Whether landing on `state` takes the document back through its flow, which undoes an
+        approval. A status the flow has no step for is off its map, and the approval stands."""
+        self.ensure_one()
+        if not self.approval_enabled:
+            return False
+        workflow = self._approval_flow()
+        ordered = list(workflow._ordered_stages())
+        target = workflow._stage_for_native(state)
+        if not target or target not in ordered:
+            return False
+        if target.fold:
+            # A way out stands aside from the order, not at a place in it.
+            return target._is_abandonment()
+        current = self.approval_stage_id
+        return ordered.index(target) <= (
             ordered.index(current) if current in ordered else -1
         )
 
@@ -1385,8 +1489,8 @@ class ApprovalWorkflowMixin(models.AbstractModel):
         approved = self.approval_level_ids.filtered(
             lambda step: step.status == 'approved' and not step.is_cancelled,
         )
-        for stage in self.approval_workflow_id.stage_ids.filtered('is_approval'):
-            wanted = stage.approval_line_ids
+        for stage in self._approval_flow().stage_ids.filtered('is_approval'):
+            wanted = stage._levels()
             if not wanted:
                 # A stage marked for approval and given no level: nothing to clear.
                 stages |= stage
@@ -1400,21 +1504,39 @@ class ApprovalWorkflowMixin(models.AbstractModel):
             stages |= self.approval_custom_stage_id
         return stages
 
-    def _approval_blocking_stages(self, target_state=None):
-        """Approval stages this document has not cleared on its way to `target_state`,
-        read as a standing rule rather than as one step. Stages approved never block."""
+    def _approval_blocking_stages(self, target_state=None, target_stage=None):
+        """Approval stages not cleared on the way to `target_state`, read as a standing rule
+        rather than one step. Stages already approved never block."""
         self.ensure_one()
-        workflow = self.approval_workflow_id
+        workflow = self._approval_flow()
         empty = self.env['approval.workflow.stage']
         if not workflow:
             return empty
         ordered = list(workflow._ordered_stages())
-        target = workflow._stage_for_native(target_state) if target_state else empty
+        target = target_stage or (
+            workflow._stage_for_native(target_state) if target_state else empty)
         end = ordered.index(target) if target and target in ordered else len(ordered)
         behind = empty.browse([
             stage.id for stage in ordered[:end] if stage._applies_to()
         ])
         return behind - self._approval_satisfied_stages()
+
+    def _approval_skips_a_stage(self, stage):
+        """Whether landing on `stage` would carry the document around an approval it has not
+        been given. Asked as the write asks it, so a button is offered where it would be accepted."""
+        self.ensure_one()
+        workflow = self._approval_flow()
+        if not workflow or not stage or stage.fold or self._approval_gate_skipped():
+            return False
+        ordered = list(workflow._ordered_stages())
+        if stage not in ordered:
+            return False
+        current = self.approval_stage_id
+        # A step back, or one no further along, is not a way past anything.
+        if ordered.index(stage) <= (
+                ordered.index(current) if current in ordered else -1):
+            return False
+        return bool(self._approval_blocking_stages(target_stage=stage))
 
     # --- Buttons -------------------------------------------------------
     def action_approval_transition(self, transition_id=None):
@@ -1450,7 +1572,7 @@ class ApprovalWorkflowMixin(models.AbstractModel):
                     "Check the buttons of the %(workflow)s workflow.",
                     stage=rec.approval_stage_id.name or _("the current stage"),
                     document=rec.display_name,
-                    workflow=rec.approval_workflow_id.display_name or _("configured"),
+                    workflow=rec._approval_flow().display_name or _("configured"),
                 ))
             rec._approval_apply_transition(transition)
         return True
@@ -1463,6 +1585,11 @@ class ApprovalWorkflowMixin(models.AbstractModel):
         )[:1]
         if transition:
             return self.action_approval_transition(transition.id)
+        # No Approve button was offered. If the stage has one the user's groups bar,
+        # that is the answer; a stage with none at all falls through below.
+        self.approval_stage_id._transitions_of_kind('approve')._check_any_allows(
+            self.env.user,
+        )
         # A stage may carry an approval without a button out of it: the document then
         # stops there once approved, and the decision is still recorded.
         return self._approval_wizard_action(
@@ -1510,12 +1637,10 @@ class ApprovalWorkflowMixin(models.AbstractModel):
         return answer if isinstance(answer, dict) else True
 
     def _approval_auto_confirm(self):
-        """After the final approval, press the workflow's Confirm With button where it
-        is set to Automatic Next Stage. A press that fails, or that asks for more
-        input, is undone on its own: the approval stands and the button is left for
-        somebody to press."""
+        """After the final approval, press Confirm With where it is set to Automatic. A press
+        that fails or asks for more input undoes itself: the approval stands, the button waits."""
         self.ensure_one()
-        workflow = self.approval_workflow_id
+        workflow = self._approval_flow()
         if not workflow or workflow.after_approval != 'automatic':
             return False
         self.invalidate_recordset(['approval_stage_id', 'approva_state'])
@@ -1562,7 +1687,10 @@ class ApprovalWorkflowMixin(models.AbstractModel):
             self._approval_apply_transition(transition)
         record = self.env['approval.record'].sudo().create(values)
         self.invalidate_recordset(['approval_level_ids'])
-        self._approval_log_decision(note, refused=True)
+        self._approval_log_decision(
+            note, refused=True, tell_requester=True,
+            standing_in_for=record.delegated_for_id,
+        )
         return record
 
     def _approval_enter_stage(self, stage, _seen=None):
@@ -1580,27 +1708,23 @@ class ApprovalWorkflowMixin(models.AbstractModel):
             'approval_parked_state': self._approval_status(),
         }
         if stage.is_approval:
+            if self.approva_state != 'pending':
+                # Sent for approval now rather than carried between levels: the sender stands behind
+                # it as much as the author. Written before the approvers, which leaves them out.
+                self.with_context(**self._approval_engine_context()).write(
+                    {'approval_submitted_uid': self.env.uid},
+                )
             line = stage._first_line()
             if not line:
                 raise ValidationError(_(
                     "The approval stage %s has no approval level.", stage.name,
                 ))
-            # Every level, not only the first. Refuse now rather than parking the
-            # document where nobody can decide — typically a job position whose
-            # employees have no user, or none the model lets read it. A level above
-            # checked only on arrival would stop the document after an approval had
-            # already been given, which there is then no clean way back from.
-            for item in stage.approval_line_ids.sorted(
+            # Every level, not only the first: refuse now rather than park the document where
+            # nobody can decide, which after an approval there is no clean way back from.
+            for item in stage._levels().sorted(
                     lambda rec: int(rec.level or 0)):
                 if not item._approvers(self, stage):
-                    raise ValidationError(_(
-                        "The %(level)s level of %(stage)s has no approver.\n"
-                        "Check the Approval Workflow configuration.",
-                        level=dict(item._fields['level'].selection).get(
-                            item.level, item.level,
-                        ),
-                        stage=stage.name,
-                    ))
+                    raise ValidationError(item._no_approver_message(self, stage))
             approvers = line._approvers(self, stage)
             vals.update({
                 'approva_state': 'pending',
@@ -1626,7 +1750,7 @@ class ApprovalWorkflowMixin(models.AbstractModel):
             raise ValidationError(_(
                 "The stages %s lead round in a circle and none of them asks this "
                 "document for an approval.\nCheck the buttons of the %s workflow.",
-                stage.name, self.approval_workflow_id.display_name,
+                stage.name, self._approval_flow().display_name,
             ))
         seen.add(stage.id)
         onward = stage._transitions_of_kind('approve').sorted('sequence')[:1]
@@ -1662,6 +1786,15 @@ class ApprovalWorkflowMixin(models.AbstractModel):
         """Hand the document to the level above, or mark the stage approved. Returns
         the level now waited on, empty when the stage is done with."""
         self.ensure_one()
+        current = stage._line_for_level(self.level_val or 0)
+        remaining = current._remaining_approvers(self, stage) if current else None
+        if remaining:
+            # Decided By is Every Approver and some of them have yet to: the document stays
+            # on this level, now waiting only on those who have not decided.
+            self.sudo().write({'approval_user_ids': [(6, 0, remaining.ids)]})
+            self._approval_close_activities()
+            self._approval_schedule_activities(stage)
+            return current
         line = stage._next_line(self.level_val or 0)
         if not line:
             self.sudo().write({'approva_state': 'approved'})
@@ -1670,6 +1803,15 @@ class ApprovalWorkflowMixin(models.AbstractModel):
         # An empty level advances rather than being refused, which would roll back an
         # approval that was legitimately given.
         approvers = line._approvers(self, stage)
+        if not approvers and hasattr(self, 'message_post'):
+            # Said out loud: a level nobody is left to decide stops the document here,
+            # and whoever is waiting on it should hear that rather than guess.
+            self.sudo().message_post(body=_(
+                "Nobody is left to approve the %(level)s level of %(stage)s. Name an "
+                "approver who has not already decided on this document.",
+                level=dict(line._fields['level'].selection).get(line.level, line.level),
+                stage=stage.name,
+            ))
         self.sudo().write({
             'approva_state': 'pending',
             'level_val': int(line.level),
@@ -1694,6 +1836,7 @@ class ApprovalWorkflowMixin(models.AbstractModel):
                 'approval_user_ids': [(5, 0, 0)],
                 'approval_custom_stage_id': False,
                 'approval_parked_state': False,
+                'approval_submitted_uid': False,
             })
             rec._approval_close_activities()
             rec.invalidate_recordset(['approval_level_ids'])
@@ -1734,20 +1877,99 @@ class ApprovalWorkflowMixin(models.AbstractModel):
             return
         self.sudo().message_post(body=_("Moved to %s.", stage.name))
 
-    def _approval_log_decision(self, note, refused=False):
-        """Record the decision, and whatever was said with it, where people read it."""
+    def _approval_requester(self):
+        """Whoever raised the document: the user a stage bars from approving its own."""
+        self.ensure_one()
+        return self.create_uid
+
+    def _approval_log_decision(self, note, refused=False, tell_requester=False,
+                               standing_in_for=None):
+        """Record the decision where people read it, and tell whoever raised the
+        document once the round is settled: a note notifies nobody by itself."""
         self.ensure_one()
         if not hasattr(self, 'message_post'):
             return
-        body = (
-            _("Sent back by %s.", self.env.user.display_name) if refused
-            else _("Approved by %s.", self.env.user.display_name)
-        )
+        for_whom = standing_in_for
+        if for_whom:
+            body = (
+                _("Sent back by %(user)s, standing in for %(approver)s.",
+                  user=self.env.user.display_name, approver=for_whom.display_name)
+                if refused else
+                _("Approved by %(user)s, standing in for %(approver)s.",
+                  user=self.env.user.display_name, approver=for_whom.display_name)
+            )
+        else:
+            body = (
+                _("Sent back by %s.", self.env.user.display_name) if refused
+                else _("Approved by %s.", self.env.user.display_name)
+            )
         if note:
             # Markup, so the line break is one: %-formatting a plain string leaves
             # message_post nothing to tell markup from text.
             body = Markup('%s<br/>%s') % (body, _("Note: %s", note))
-        self.sudo().message_post(body=body)
+        message = self.sudo().message_post(body=body)
+        told = self._approval_requester().partner_id if tell_requester else None
+        if told and told != self.env.user.partner_id:
+            self._approval_notify_requester(message, told)
+
+    def _approval_report_approvers(self, stage, line, gone, left):
+        """Say what became of the people a waiting document was asked of. Whoever dropped
+        out is named; a level left with nobody is called out rather than left to sit."""
+        self.ensure_one()
+        if not hasattr(self, 'message_post') or not gone:
+            return
+        level = dict(line._fields['level'].selection).get(line.level, line.level)
+        if left:
+            self.sudo().message_post(body=_(
+                "%(gone)s can no longer approve this document. The %(level)s level of "
+                "%(stage)s is now with %(left)s.",
+                gone=', '.join(gone.mapped('name')), level=level, stage=stage.name,
+                left=', '.join(left.mapped('name')),
+            ))
+            return
+        message = self.sudo().message_post(body=_(
+            "%(gone)s can no longer approve this document, and nobody else is named at "
+            "the %(level)s level of %(stage)s. It is waiting for an approval that "
+            "cannot be given.\n"
+            "Name an approver at that level, or clear the approval.",
+            gone=', '.join(gone.mapped('name')), level=level, stage=stage.name,
+        ))
+        self._approval_tell_watchers(message)
+
+    def _approval_tell_watchers(self, message):
+        """Put a stuck document in front of the people who can do something about it:
+        whoever raised it, and the administrators who may name another approver."""
+        partners = self._approval_requester().partner_id
+        partners |= self.env.ref(
+            '%s.group_approval_manager' % MODULE,
+        ).sudo().all_user_ids.partner_id
+        for partner in partners - self.env.user.partner_id:
+            self.env['mail.notification'].sudo().create({
+                'mail_message_id': message.id,
+                'res_partner_id': partner.id,
+                'notification_type': 'inbox',
+                'notification_status': 'sent',
+            })
+
+    def _approval_notify_requester(self, message, partner):
+        """Put the outcome in front of whoever raised the document: an inbox notice always, an
+        email where the workflow asks. Never the followers, so the customer is not told."""
+        self.env['mail.notification'].sudo().create({
+            'mail_message_id': message.id,
+            'res_partner_id': partner.id,
+            'notification_type': 'inbox',
+            'notification_status': 'sent',
+        })
+        if not self._approval_flow().email_notification:
+            return
+        self.env['mail.mail'].sudo().create({
+            'subject': _("%s: approval update", self.display_name),
+            'body_html': message.body,
+            'recipient_ids': [(6, 0, partner.ids)],
+            'model': self._name,
+            'res_id': self.id,
+            'auto_delete': True,
+        })
 
     def _approval_activity_type(self):
         """The activity type this module schedules its to-dos with: its own, so the
@@ -1760,11 +1982,13 @@ class ApprovalWorkflowMixin(models.AbstractModel):
     def _approval_schedule_activities(self, stage):
         """Put a to-do on the desk of everyone the document is waiting on."""
         self.ensure_one()
-        if not stage.schedule_activity or not hasattr(self, 'activity_schedule'):
+        if not stage.schedule_activity:
             return
         activity_type = self._approval_activity_type()
         if not activity_type:
             return
+        if not hasattr(self, 'activity_schedule'):
+            return self._approval_to_do_by_hand(stage, activity_type)
         for user in self.approval_user_ids:
             self.sudo().activity_schedule(
                 # By xmlid: activity_schedule takes the reference, not the id.
@@ -1774,17 +1998,53 @@ class ApprovalWorkflowMixin(models.AbstractModel):
                 note=_("%s is waiting for your approval.", self.display_name),
             )
 
+    def _approval_to_do_by_hand(self, stage, activity_type):
+        """The to-do for a document type Odoo gave a chatter but no activities, a payslip
+        say. Written by model and id, which is all a to-do needs, and said in the inbox as
+        well: such a form has no activity bar to show it on."""
+        self.ensure_one()
+        approvers = self.approval_user_ids
+        if not approvers:
+            return
+        self.env['mail.activity'].sudo().create([{
+            'res_model_id': self.env['ir.model']._get_id(self._name),
+            'res_model': self._name,
+            'res_id': self.id,
+            'activity_type_id': activity_type.id,
+            'user_id': user.id,
+            'summary': _("Approval: %s", stage.name),
+            'note': _("%s is waiting for your approval.", self.display_name),
+        } for user in approvers])
+        if not hasattr(self, 'message_post'):
+            return
+        message = self.sudo().message_post(body=_(
+            "%(document)s is waiting for the approval of %(who)s.",
+            document=self.display_name, who=', '.join(approvers.mapped('name')),
+        ))
+        for partner in approvers.partner_id - self.env.user.partner_id:
+            self.env['mail.notification'].sudo().create({
+                'mail_message_id': message.id,
+                'res_partner_id': partner.id,
+                'notification_type': 'inbox',
+                'notification_status': 'sent',
+            })
+
     def _approval_close_activities(self):
         """Clear the to-dos this module put there, whatever the outcome was."""
         self.ensure_one()
-        if not hasattr(self, 'activity_ids'):
-            return
         activity_type = self._approval_activity_type()
         if not activity_type:
             return
-        stale = self.sudo().activity_ids.filtered(
-            lambda activity: activity.activity_type_id == activity_type,
-        )
+        if hasattr(self, 'activity_ids'):
+            stale = self.sudo().activity_ids.filtered(
+                lambda activity: activity.activity_type_id == activity_type,
+            )
+        else:
+            # Put there by model and id, so they are found back the same way.
+            stale = self.env['mail.activity'].sudo().search([
+                ('res_model', '=', self._name), ('res_id', '=', self.id),
+                ('activity_type_id', '=', activity_type.id),
+            ])
         stale.unlink()
 
 
@@ -1803,12 +2063,8 @@ KEY_BUTTON_ARCH = """
 
 
 class ApprovalWorkflowKeyMixin(models.AbstractModel):
-    """Given to whatever a workflow's Applies To keys its documents on — a Project whose
-    Tasks are approved in steps of its own — so the workflows configured for those
-    documents can be reached from the record that chooses them.
-
-    It holds nothing of its own. The workflow's Applies To stays the one place the
-    choice is written, and this reads it, so the two can never say different things."""
+    """Given to whatever a workflow's Applies To keys its documents on, so those workflows
+    can be reached from the record that chooses them. It holds nothing of its own."""
 
     _name = KEY_MIXIN
     _description = 'Approval Workflow Key Mixin'
@@ -1856,9 +2112,8 @@ class ApprovalWorkflowKeyMixin(models.AbstractModel):
 
 
 class ApprovalWorkflowChildMixin(models.AbstractModel):
-    """Given to the lines of a document a workflow is configured for, so a change made
-    to the lines directly, not through the document, is compared against the document's
-    Applies To values exactly as a change made through the document is."""
+    """Given to the lines of a document a workflow drives, so a change made straight to the
+    lines is compared against the document's Applies To exactly as one made through it."""
 
     _name = CHILD_MIXIN
     _description = 'Approval Workflow Line Watcher'

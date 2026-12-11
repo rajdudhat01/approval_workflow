@@ -13,6 +13,7 @@
                     <field name="level"/>
                     <field name="job_id" optional="hide"/>
                     <field name="approved_user_id"/>
+                    <field name="delegated_for_id" optional="hide"/>
                     <field name="approved_date"/>
                     <field name="note" optional="hide"/>
                     <field name="status" widget="badge"
@@ -56,6 +57,8 @@
                             <group>
                                 <field name="status"/>
                                 <field name="approved_user_id"/>
+                                <field name="delegated_for_id"
+                                       invisible="not delegated_for_id"/>
                                 <field name="approved_date"/>
                                 <field name="job_id"/>
                                 <field name="is_cancelled"/>

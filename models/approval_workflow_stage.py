@@ -7,6 +7,10 @@ from odoo.fields import Command
 # into a clean 10, 20, 30 ... after a stage is inserted or moved.
 SEQUENCE_STEP = 10
 
+# How many of a level's approvers it waits for. Set on the workflow, overridden by a
+# stage and then by a level, the same way Approve By is.
+DECIDED_BY = [('any', 'Any One Approver'), ('all', 'Every Approver')]
+
 STAGE_KINDS = [
     ('native', 'Default'),
     ('custom', 'Custom'),
@@ -61,6 +65,11 @@ class ApprovalWorkflowStage(models.Model):
         help="Who the levels of this stage are resolved through. Left empty, the "
              "workflow's own setting applies.",
     )
+    decided_by = fields.Selection(
+        DECIDED_BY, string="Decided By",
+        help="How many of a level's approvers this stage waits for. Left empty, the "
+             "workflow's own setting applies.",
+    )
     approval_line_ids = fields.Many2many(
         'approval.workflow.line', 'approval_workflow_line_stage_rel',
         'stage_id', 'line_id', string="Approval Levels", copy=True,
@@ -85,9 +94,10 @@ class ApprovalWorkflowStage(models.Model):
              "on, and close it again once they decided.",
     )
     block_self_approval = fields.Boolean(
-        string="Requester Cannot Approve",
+        string="Requester Cannot Approve", default=True,
         help="Leave the person who raised the document out of this stage's approvers. "
-             "A level left with nobody to ask refuses the document up front.",
+             "A level left with nobody to ask refuses the document up front.\n"
+             "On by default: an approval nobody but the requester gave is not one.",
     )
     run_action_as = fields.Selection(
         [('system', 'The system'), ('approver', 'The approver')],
@@ -188,9 +198,8 @@ class ApprovalWorkflowStage(models.Model):
             stage.placement_warning = stage._placement_warning()
 
     def _placement_warning(self):
-        """Say so where an approval on this stage could never hold a document: because
-        nothing it could guard comes after it, or because the model reaches the statuses
-        that do by itself. A warning, never a refusal."""
+        """Say so where an approval on this stage could never hold a document: nothing it
+        could guard comes after it, or the model reaches those statuses by itself. Never a refusal."""
         self.ensure_one()
         workflow = self.workflow_id
         if not self.is_approval or not workflow.model_name:
@@ -216,10 +225,12 @@ class ApprovalWorkflowStage(models.Model):
         if not workflow._status_is_derived(workflow.model_name,
                                            workflow.status_field):
             return False
-        # The last status somebody has to press for: the only one a derived status
-        # cannot arrive at on its own, so the only place an approval stops anything.
-        pressed = next((item for item in reversed(ahead) if item.native_method), None)
-        crossed = [item for item in ahead if item != pressed]
+        # The first status after this one that somebody has to press for: a document
+        # cannot get past it on its own, so that is where this approval bites.
+        pressed = next((item for item in ahead if item.native_method), None)
+        # Only what the document reaches by itself before then is walked past. Anything
+        # after the pressed status is already behind this approval.
+        crossed = ahead[:ahead.index(pressed)] if pressed else []
         if not pressed or not crossed:
             return False
         return _(
@@ -330,29 +341,46 @@ class ApprovalWorkflowStage(models.Model):
         # records are in memory and the o2m is not re-read from the database.
         return list(self.workflow_id.stage_ids.sorted('sequence'))
 
+    def _is_abandonment(self):
+        """Whether this stage is where a document goes when it is given up. A stage folds for
+        two reasons, abandonment or the model's bar hiding it, and only the first is a way out."""
+        self.ensure_one()
+        from .approval_workflow import _is_exit
+        return _is_exit(self.native_value or '', self.name or '')
+
     # --- Approval helpers ----------------------------------------------
     def _effective_approve_by(self):
         self.ensure_one()
         return self.approve_by or self.workflow_id.approve_by
 
+    def _effective_decided_by(self):
+        self.ensure_one()
+        return self.decided_by or self.workflow_id.decided_by or 'any'
+
+    def _levels(self):
+        """The levels of this stage, read as the engine rather than as the reader. Who
+        approves is configuration: a document is gated the same whoever is looking at it,
+        and only the people who run the approvals are shown the names."""
+        return self.sudo().approval_line_ids
+
     def _applies_to(self):
         """Whether this stage stops a document at all: marked an approval stage and
         given somebody to wait for. One with no level is walked straight through."""
         self.ensure_one()
-        return bool(self.is_approval and self.approval_line_ids)
+        return bool(self.is_approval and self._levels())
 
     def _line_for_level(self, level):
         """The level of this stage numbered ``level`` (an int or a string)."""
         self.ensure_one()
         level = str(level)
-        return self.approval_line_ids.filtered(
+        return self._levels().filtered(
             lambda line: line.level == level,
         )[:1]
 
     def _next_line(self, level):
         """The lowest level of this stage above ``level``, so gaps do not stall a flow."""
         self.ensure_one()
-        above = self.approval_line_ids.filtered(
+        above = self._levels().filtered(
             lambda line: line.level and int(line.level) > int(level or 0),
         )
         return above.sorted(lambda line: int(line.level))[:1]
@@ -397,17 +425,6 @@ class ApprovalWorkflowStage(models.Model):
         self.ensure_one()
         return self.transition_ids.filtered(lambda item: item.trigger == trigger)
 
-    def _transition_values_to(self, target, **values):
-        """Values for a button out of this stage, landing on ``target``."""
-        self.ensure_one()
-        return dict({
-            'workflow_id': self.workflow_id.id,
-            'name': target.name,
-            'stage_id': self.id,
-            'next_stage_id': target.id,
-            'trigger': 'manual',
-        }, **values)
-
     # --- CRUD ----------------------------------------------------------
     @api.model
     def _levels_with_workflow(self, commands, workflow_id):
@@ -433,7 +450,11 @@ class ApprovalWorkflowStage(models.Model):
                 vals['approval_line_ids'] = self._levels_with_workflow(
                     vals['approval_line_ids'], vals.get('workflow_id'),
                 )
-        stages = super().create(vals_list)
+        # The levels created along with the stage are linked by this very call, so they
+        # are not held to having one until it returns.
+        stages = super(ApprovalWorkflowStage, self.with_context(
+            awf_linking_levels=True,
+        )).create(vals_list)
         stages._promote_to_approval()
         # Not wired here: a stage is created before it is placed, so its sequence says
         # nothing yet. The pass that runs once the workflow is saved draws the buttons.
@@ -442,9 +463,12 @@ class ApprovalWorkflowStage(models.Model):
     def write(self, vals):
         if vals.get('approval_line_ids'):
             # One workflow per stage, so a multi-stage write of the same levels is
-            # still unambiguous for each of them in turn.
+            # still unambiguous for each of them in turn. The levels this write creates
+            # are linked by it, so they are not held to having a stage until it is done.
             for stage in self:
-                super(ApprovalWorkflowStage, stage).write(dict(
+                super(ApprovalWorkflowStage, stage.with_context(
+                    awf_linking_levels=True,
+                )).write(dict(
                     vals,
                     approval_line_ids=self._levels_with_workflow(
                         vals['approval_line_ids'], stage.workflow_id.id,
@@ -459,6 +483,9 @@ class ApprovalWorkflowStage(models.Model):
         # Never on a plain resequence, which happens mid-way through Load Defaults.
         if 'approval_line_ids' in vals or 'is_approval' in vals:
             self._wire_workflow()
+        if 'approval_line_ids' in vals:
+            # Now the links are in, every level the stage touched has to hold one.
+            self.approval_line_ids._check_the_level_holds_a_stage()
         if 'native_method' in vals:
             self._propagate_native_method()
         return True
@@ -480,9 +507,8 @@ class ApprovalWorkflowStage(models.Model):
         return reached
 
     def _check_not_still_needed(self):
-        """A stage a pending document has yet to walk through cannot be deleted. Its
-        buttons are deleted with it and the document keeps its Pending status, so it is
-        left blocked by the approval with nothing left to press."""
+        """A stage a pending document has yet to walk through cannot be deleted: its buttons go
+        with it and the document is left blocked by the approval with nothing to press."""
         blocked = {}
         for workflow in self.workflow_id:
             doomed = self.filtered(lambda stage: stage.workflow_id == workflow)

@@ -19,9 +19,8 @@
          the databases already running, which noupdate would stop. -->
     <data>
 
-        <!-- The configuration belongs to the company that wrote it. A workflow with no
-             company is every company's, so it stays readable by all of them; the three
-             models below carry no company of their own and follow their workflow's. -->
+        <!-- The configuration belongs to the company that wrote it; one with no company is
+             every company's. The models below carry none of their own and follow it. -->
         <record id="approval_workflow_company_rule" model="ir.rule">
             <field name="name">Approval Workflow: multi-company</field>
             <field name="model_id" ref="model_approval_workflow"/>
@@ -61,10 +60,8 @@
             </field>
         </record>
 
-        <!-- A decision being taken is the approver's own until they take it. The wizard
-             needs full rights to work at all, so ownership is what confines it; nothing
-             reads a row but the session that wrote it, and the transient vacuum clears
-             every user's rows elevated. Global, so it holds for administrators too. -->
+        <!-- A decision being taken is the approver's own until they take it: the wizard needs
+             full rights, so ownership confines it. Global, so it holds for administrators too. -->
         <record id="approval_update_lines_own_rule" model="ir.rule">
             <field name="name">Approval Decision: only your own</field>
             <field name="model_id" ref="model_approval_update_lines"/>

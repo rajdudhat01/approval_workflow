@@ -62,14 +62,15 @@ class ApprovalUpdateLines(models.TransientModel):
 
     def _level_line(self, document, stage):
         """The level of the stage the current user is about to decide on: the one the
-        document waits for, provided the user, or the document, names them an approver."""
+        document waits for, provided the document names them an approver."""
         line = stage._line_for_level(
             document.level_val or 1,
         ) or stage._first_line()
         if not line:
             return line
-        allowed = line._approvers(document, stage) | document.approval_user_ids
-        if self.env.user in allowed:
+        # The document's own approvers, which is what the Approve button is shown by: one rule
+        # for both, or a decision could be taken where none is offered.
+        if self.env.user in document.approval_user_ids:
             return line
         return self.env['approval.workflow.line']
 
@@ -87,6 +88,7 @@ class ApprovalUpdateLines(models.TransientModel):
             'job_id': line.job_id.id,
             'level': line.level,
             'approved_user_id': self.env.user.id,
+            'delegated_for_id': line._standing_in_for(self.env.user, document).id,
             # Stamped here, never taken from the caller: a decision is timed by the server
             # that records it, not by whoever asks for it to be recorded.
             'approved_date': fields.Datetime.now(),
@@ -94,7 +96,7 @@ class ApprovalUpdateLines(models.TransientModel):
             'status': status,
         }
 
-    def _prepare(self):
+    def _prepare(self, trigger='approve'):
         """Resolve document, stage and level, or explain why the decision is refused."""
         self.ensure_one()
         document = self._document()
@@ -113,27 +115,33 @@ class ApprovalUpdateLines(models.TransientModel):
                 "You are not an approver of the level %s is currently waiting for.",
                 document.display_name,
             ))
+        stage._transitions_of_kind(trigger)._check_any_allows(self.env.user)
         return document, stage, line
 
     def _transition(self, stage, trigger='approve'):
-        """The button this decision travels on: the one the approver pressed, or
-        failing that the stage's own button of that kind."""
+        """The button this decision travels on: the one the approver pressed, else the stage's
+        own button of that kind. One whose Allowed Groups bar the user is not one they may use."""
         self.ensure_one()
-        if self.transition_id and self.transition_id.stage_id == stage:
+        allowed = stage._transitions_of_kind(trigger).filtered(
+            lambda item: item._allows(self.env.user),
+        )
+        if self.transition_id and self.transition_id in allowed:
             return self.transition_id
-        return stage._transitions_of_kind(trigger)[:1]
+        return allowed[:1]
 
     # --- Buttons -------------------------------------------------------
     def reject_approval_line(self):
         """Record the refusal and send the document back where the flow says.
         The reason is required: the note is the only place the answer can live."""
-        document, stage, line = self._prepare()
+        document, stage, line = self._prepare('reject')
         if not (self.note or '').strip():
             raise UserError(_(
                 "Say why %s is being sent back. The reason is kept with the document "
                 "and shown to whoever raised it.", document.display_name,
             ))
-        document._approval_send_back(
+        # The same rights the Approve beside it runs on: an approver who may say yes has to be
+        # able to say no. The chatter is still posted from the acting user.
+        self._acting_document(document, stage)._approval_send_back(
             self._transition(stage, 'reject'),
             self._decision_values(document, stage, line, 'rejected'),
             self.note,
@@ -145,21 +153,32 @@ class ApprovalUpdateLines(models.TransientModel):
         if self.decision == 'reject':
             return self.reject_approval_line()
         document, stage, line = self._prepare()
-        self.env['approval.record'].sudo().create(
+        record = self.env['approval.record'].sudo().create(
             dict(self._decision_values(document, stage, line, 'approved'),
                  approval_status=True),
         )
         document.invalidate_recordset(['approval_level_ids'])
-        document._approval_log_decision(self.note)
-
-        if document._approval_open_next_level(stage):
+        # Asked first, so the note tells the requester the outcome, not every step.
+        waiting_on_more = document._approval_open_next_level(stage)
+        document._approval_log_decision(
+            self.note, tell_requester=not waiting_on_more,
+            standing_in_for=record.delegated_for_id,
+        )
+        if waiting_on_more:
             # Another level still has to approve; the document stays on this stage.
             return {'type': 'ir.actions.act_window_close'}
 
         transition = self._transition(stage)
         if transition:
-            self._acting_document(document, stage)._approval_apply_transition(transition)
-            document._approval_auto_confirm()
+            acting = self._acting_document(document, stage)
+            answer = acting._approval_apply_transition(transition)
+            # An action that stops to ask something is handed to the screen, not dropped, or the
+            # document is left behind its approval. One that only shows something is let go.
+            if isinstance(answer, dict) and answer.get('target') == 'new':
+                return answer
+            # The same rights as the Approve it follows: pressing Confirm With is the
+            # flow carrying on by itself, not the approver acting a second time.
+            acting._approval_auto_confirm()
         return {'type': 'ir.actions.act_window_close'}
 
     @api.model

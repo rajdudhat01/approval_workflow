@@ -44,6 +44,11 @@ class ApprovalRecord(models.Model):
     )
 
     approved_user_id = fields.Many2one('res.users', string="Approved By")
+    delegated_for_id = fields.Many2one(
+        'res.users', string="Standing In For", ondelete='set null',
+        help="Set where the decision was taken by a delegate: the approver the level "
+             "names, who was out of office at the time.",
+    )
     approved_date = fields.Datetime(string="Approved On")
     user_name = fields.Char(string="User Names", compute='_compute_user_name')
     user_ids = fields.Many2many(
@@ -88,14 +93,76 @@ class ApprovalRecord(models.Model):
                 "%s,%s" % (rec.res_model, rec.res_id) if rec.res_model else False
             )
 
+    # --- Who may see a step --------------------------------------------
+    def _steps_out_of_reach(self):
+        """The steps of `self` taken on a document this user may not open. A step naming them
+        stays theirs, and an approval administrator keeps the whole trail."""
+        if self.env.su or not self or self.env.user.has_group(
+                'anansi_approval_workflow.group_approval_manager'):
+            return self.browse()
+        user = self.env.user
+        # Elevated: these are the very rows whose readability is being decided.
+        theirs = self.sudo().filtered(
+            lambda rec: rec.approved_user_id != user and user not in rec.user_ids,
+        )
+        access = self.env['ir.model.access']
+        by_model, out = defaultdict(list), []
+        for rec in theirs:
+            if rec.res_model and rec.res_id:
+                by_model[rec.res_model].append(rec)
+            else:
+                out.append(rec.id)
+        for model_name, steps in by_model.items():
+            model = self.env.get(model_name)
+            if model is None or not access.check(model_name, 'read', False):
+                out.extend(rec.id for rec in steps)
+                continue
+            allowed = set(model.browse({rec.res_id for rec in steps})
+                          .exists()._filtered_access('read').ids)
+            out.extend(rec.id for rec in steps if rec.res_id not in allowed)
+        return self.browse(out)
+
+    @api.model
+    def _search(self, domain, offset=0, limit=None, order=None, *,
+                bypass_access=False, **kwargs):
+        """Drop the steps whose document the searcher cannot open. The history points at a model
+        and an id, not a relation, so no record rule reaches it: the question is asked here."""
+        query = super()._search(domain, offset, limit, order,
+                                bypass_access=bypass_access, **kwargs)
+        if bypass_access or self.env.su:
+            return query
+        found = self.browse(query)
+        out = found._steps_out_of_reach()
+        return (found - out)._as_query(order) if out else query
+
+    def _check_access(self, operation):
+        """The same question for a step reached by id rather than by search."""
+        result = super()._check_access(operation)
+        if operation != 'read':
+            return result
+        out = self._steps_out_of_reach()
+        if not out:
+            return result
+        forbidden = (result[0] | out) if result else out
+        return forbidden, lambda: AccessError(_(
+            "You are not allowed to read the approval history of documents you "
+            "cannot open.",
+        ))
+
+    @api.model
+    def _read_group(self, domain, groupby=(), aggregates=(), having=(), offset=0,
+                    limit=None, order=None):
+        """Grouping builds its own query and never asks _search, so a count or a
+        grouped note would otherwise say what the rows themselves may not."""
+        if not self.env.su:
+            domain = list(domain) + [('id', 'in', self.search(domain).ids)]
+        return super()._read_group(domain, groupby, aggregates, having,
+                                   offset, limit, order)
+
     # --- Taking an approval back --------------------------------------
     def action_remove_entry(self):
-        """Take these approval steps back, as though they had never been given.
-        Deleting the step is the whole act; unlink below realigns the document.
-
-        The history is read-only to everybody, so taking a step back is elevated — and
-        checked here first, because a public method is callable by anyone who knows its
-        name, whatever the button on the screen is restricted to."""
+        """Take these approval steps back as though never given; unlink realigns the document.
+        Elevated because the history is read-only, and checked here: a public method is callable."""
         if not self.env.user.has_group(
                 'anansi_approval_workflow.group_approval_manager'):
             raise AccessError(_(

@@ -1,7 +1,7 @@
 # -*- coding: utf-8 -*-
 {
     'name': 'Approval Workflow',
-    'version': '19.0.3.24.0',
+    'version': '19.0.3.69.0',
     'category': 'Extra Tools/Approvals',
     'summary': 'Design the stage flow and the approvals of any Odoo model',
     'author': 'Anansi Techsol',
@@ -19,9 +19,11 @@
         'security/approval_record_rules.xml',
         'data/approval_activity_type.xml',
         'data/approval_workflow_data.xml',
+        'data/approval_delegation_cron.xml',
         'wizard/approval_update_lines_views.xml',
         'views/approval_workflow_views.xml',
         'views/approval_record_views.xml',
+        'views/res_users_views.xml',
         'views/approval_workflow_menu.xml',
     ],
     'assets': {

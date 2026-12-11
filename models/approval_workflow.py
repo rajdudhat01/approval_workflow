@@ -1,5 +1,6 @@
 # -*- coding: utf-8 -*-
 import copy
+import difflib
 import json
 import logging
 import re
@@ -17,16 +18,19 @@ from odoo.fields import Command
 from odoo.tools.safe_eval import safe_eval
 
 from .approval_workflow_mixin import (
-    EXCLUSION_PARAMETER, KEY_MIXIN, MIXIN, MODULE, RAW_VIEW, _domain_field_names,
-    approval_models, engine_field_names, is_approval_model, offer_models,
-    status_fields,
+    ENGINE_FIELDS, EXCLUSION_PARAMETER, KEY_MIXIN, MIXIN, MODULE, RAW_VIEW,
+    _domain_field_names, approval_models, domain_paths, engine_field_names,
+    is_approval_model, offer_models, status_fields,
 )
-from .approval_workflow_stage import SEQUENCE_STEP
+from .approval_workflow_stage import DECIDED_BY, SEQUENCE_STEP
 
 _logger = logging.getLogger(__name__)
 
 # Documents named one by one in the message that refuses a deletion.
 DOCUMENTS_LISTED = 5
+
+# What a domain may hold besides its own conditions.
+DOMAIN_OPERATORS = ('&', '|', '!')
 
 # Approval levels, shared by the configuration lines and the recorded steps.
 APPROVAL_LEVELS = [
@@ -40,6 +44,10 @@ APPROVAL_LEVELS = [
     ('8', 'Eighth'),
     ('9', 'Ninth'),
 ]
+
+# A change to any of these says who approves a level, so documents already waiting on
+# it have to be told again.
+APPROVER_FIELDS = frozenset(('user_ids', 'job_id', 'approve_by', 'decided_by'))
 
 # Words that say nothing about which status a button reaches, on either side of the
 # match: the grammar of a status name, and the house style of an Odoo method name.
@@ -59,11 +67,8 @@ SEEDED_STATUS_LIMIT = 15
 # What a view writes on a field it hides outright, rather than under a condition.
 ALWAYS_HIDDEN = ('1', 'True', 'true')
 
-# The condition this module adds to the bar it takes over, read back out again before
-# the header is judged.
-# Where a database says which bar each document type's form shows, model by model.
-# A setting of the form's rather than of one workflow's, because a model may have
-# several workflows and they would have nothing to say to each other about it.
+# The condition this module adds to the bar it takes over, read back before judging.
+# Which bar each model's form shows: a setting of the form's, not of one workflow's.
 STATUS_BAR_PARAMETER = 'anansi_approval_workflow.status_bar'
 
 OWN_CONDITION = 'approval_enabled'
@@ -72,9 +77,62 @@ OWN_CONDITION = 'approval_enabled'
 # of the engine's, so every document type given the engine offers it.
 SET_STATUS = "action_approval_set_status"
 
+# Seeding hints for document types the generic reading gets wrong: ones with several
+# statuses named after approval, or a status order that is not the order of work.
+# They steer the first draft of a flow only; a flow already drawn is never touched.
+#   actions      which method really reaches a status (None: nothing presses into it)
+#   gate_before  the status the approval stage is seeded in front of
+#   send_back_to the status Send Back returns the document to
+SEEDING_HINTS = {
+    # Three statuses read as approval here — To Approve, Second Approval, Approved —
+    # so matching on the name alone lands action_approve on the first of them.
+    'hr.leave': {
+        'actions': {'validate': 'action_approve',
+                    'confirm': 'action_back_to_approval',
+                    'validate1': None},
+        'gate_before': 'validate',
+        'send_back_to': 'confirm',
+    },
+    # Expense carries on into accounting and payment after it is approved, so the last
+    # status anyone presses is a payment wizard rather than the approval itself.
+    'hr.expense': {
+        'gate_before': 'approved',
+    },
+    # Paid is where reconciliation leaves a payment rather than a step anybody presses,
+    # so the last status reached by a button is not the one worth approving. Posting is:
+    # that is what writes the journal entry and lets the money go.
+    'account.payment': {
+        'gate_before': 'in_process',
+    },
+}
+
 # The vocabulary of abandonment: a status named after one of these is folded away, so
 # an approval never holds a document back from it. Only ever a default.
 EXIT_WORDS = ('cancel', 'refuse', 'reject', 'abandon', 'void', 'expire')
+
+# What a change is noticed on where a workflow names nothing: who the document is with,
+# what it comes to, what its lines are for, and when it falls due — terms are as much
+# of the deal as the price. Only ever a default.
+RECHECK_DOCUMENT_FIELDS = ('partner_id', 'amount_total', 'amount_untaxed',
+                           'payment_term_id', 'invoice_payment_term_id')
+RECHECK_LINE_FIELDS = ('product_id', 'product_uom_qty', 'product_qty', 'quantity',
+                       'price_unit', 'price_subtotal')
+
+
+class _Blank(list):
+    """Stands in for a field the blank document has not got, so a leaf built from
+    it is told apart from a False the domain itself was written with."""
+
+
+def _widen(leaf):
+    """A leaf built from a field the blank document has not got asks for nothing, so
+    it is widened to "some". A False written into the domain means what it says."""
+    if not (isinstance(leaf, (list, tuple)) and len(leaf) == 3):
+        return leaf
+    name, operator, value = leaf
+    if not isinstance(value, _Blank):
+        return leaf
+    return (name, '!=', False) if operator in ('=', 'in') else (name, operator, False)
 
 
 def _words(text):
@@ -145,7 +203,7 @@ def _button_shows(expression, values):
 HEADER_ARCH = """
 <data>
     <field name="approval_enabled" invisible="1"/>
-    <field name="approval_workflow_id" invisible="1"/>
+    <field name="approval_workflow_ref" invisible="1"/>
     <field name="user_approve_boolean" invisible="1"/>
     <field name="approval_native_actions" invisible="1"/>
     <field name="approva_state" invisible="1" readonly="1"/>
@@ -159,37 +217,27 @@ HEADER_ARCH = """
 </data>
 """
 
-# The style a configured button asks for, as the class the web client draws a header
-# button with. The configuration screen says "Primary" rather than "btn-primary", so
-# somebody who has never seen Bootstrap can still set one up.
+# The class the web client draws a header button with. The screen says "Primary"
+# rather than "btn-primary", so it can be set up without knowing Bootstrap.
 BUTTON_CLASSES = {
     'primary': 'btn-primary',
     'secondary': 'btn-secondary',
     'danger': 'btn-danger',
 }
 
-# The flow's own bar, drawn only where the flow took the document's bar over: every
-# stage of the flow, none tucked behind a drop-down, because the flow parks documents
-# on stages the model keeps off its own bar.
+# The flow's own bar, drawn only where it took the document's over: every stage, none
+# behind a drop-down, because the flow parks documents on stages the model hides.
 FLOW_BAR_ARCH = """
 <data>
     <field name="approval_stage_id" widget="statusbar"
            options="{'clickable': 0}"
-           domain="[('workflow_id', '=', approval_workflow_id)]"
+           domain="[('workflow_id', '=', approval_workflow_ref)]"
            invisible="not approval_enabled"/>
 </data>
 """
 
-# What the flow puts on a form that keeps its own status control: the approval in
-# words, as the badge the web client draws itself. The control stays the document's
-# own — its drop-down, its bar — and the flow's moves are the header's buttons, so
-# the form carries one status control rather than two saying different halves of it.
-# No class="btn", so the form compiler puts the badge with the status bar rather than
-# among the buttons, which is where the document's own status already is.
-#
-# Stood down wherever the document's own control carries the flow itself, which is
-# what `approval_status_options` says: the stage would otherwise be on the form twice,
-# once in the header and once in the list the control drops down.
+# The approval in words as a badge, for a form keeping its own status control; no
+# class="btn", so it sits with the status bar. Stood down where that control carries it.
 DOCUMENT_STATUS_ARCH = """
 <data>
     <field name="approval_status_label" nolabel="1" widget="badge"
@@ -209,12 +257,8 @@ NATIVE_BUTTON_CONDITION = (
 
 
 def _depends_on_the_record(model, domain):
-    """Whether a field's `domain` narrows it differently from one record to the next:
-    one written as a string, naming a field of the record it is read against. A domain
-    given as a list is the same list on every record and names nothing.
-
-    The quoted parts of the string name the *comodel's* fields, which say nothing about
-    the record, so only what is left of it is read."""
+    """Whether a field's `domain` narrows it per record: one written as a string
+    naming a field of it. The quoted parts name the comodel, so only the rest is read."""
     if not isinstance(domain, str):
         return False
     unquoted = re.sub(r"'[^']*'|\"[^\"]*\"", ' ', domain)
@@ -369,8 +413,25 @@ class ApprovalWorkflow(models.Model):
     )
     applies_to_domain = fields.Char(
         string="Applies To", default='[]', copy=True,
+        # The thresholds a document is gated on: who is paid attention to and from what
+        # amount. The engine reads it elevated, so only the people who set it ever see it.
+        groups='anansi_approval_workflow.group_approval_manager',
         help="Which documents of the model this workflow drives. Narrowed, another "
              "workflow drives the rest; the narrower one wins.",
+    )
+    available_recheck_field_ids = fields.Many2many(
+        'ir.model.fields', string="Possible Re-approval Fields",
+        compute='_compute_available_recheck_field_ids',
+        help="The stored fields of the chosen model, which is where a change can be "
+             "noticed at all.",
+    )
+    recheck_field_ids = fields.Many2many(
+        'ir.model.fields', 'approval_workflow_recheck_field_rel',
+        'workflow_id', 'field_id', string="Changes Needing Re-approval", copy=True,
+        domain="[('id', 'in', available_recheck_field_ids)]",
+        help="Fields that undo the approvals already given when they change, so the "
+             "document has to be sent for approval again. Left empty, the document's "
+             "partner, its lines and its total are watched. Applies To always counts.",
     )
     status_bar = fields.Selection(
         [('auto', "Whichever suits the document"),
@@ -396,12 +457,23 @@ class ApprovalWorkflow(models.Model):
         string="Approve By", default='job_position', required=True,
         help="Default for the approval stages of this workflow; a stage may override it.",
     )
+    decided_by = fields.Selection(
+        DECIDED_BY, string="Decided By", default='any', required=True,
+        help="How many of a level's approvers have to approve. Any One Approver clears "
+             "the level on the first decision; Every Approver waits for each of them. "
+             "Default for this workflow; a stage or a level may override it.",
+    )
     after_approval = fields.Selection(
         [('manual', 'Manual Next Stage'), ('automatic', 'Automatic Next Stage')],
         string="After Approval", default='manual', required=True,
         help="Manual: after its final approval the document waits until somebody presses "
              "the next button. Automatic: the button chosen in Confirm With is pressed as "
              "soon as the final approval is given.",
+    )
+    email_notification = fields.Boolean(
+        string="Email Notification",
+        help="Also email whoever raised the document when it is sent back or finally "
+             "approved. The Odoo notification is sent either way.",
     )
     confirm_transition_options = fields.Many2many(
         'approval.workflow.transition', relation='approval_workflow_confirm_option_rel',
@@ -674,9 +746,8 @@ class ApprovalWorkflow(models.Model):
         return self.env.get(self.model_name) if self.model_name else None
 
     def _pending_documents(self):
-        """The documents this workflow still owes an approval, archived ones included.
-        Read as superuser: a stage is deleted by whoever configures the flow, who need
-        not be able to read the documents walking it."""
+        """The documents this workflow still owes an approval, archived included.
+        Superuser: whoever configures a flow need not be able to read them."""
         self.ensure_one()
         model = self._document_model()
         if (model is None or model._abstract or model._transient
@@ -838,14 +909,8 @@ class ApprovalWorkflow(models.Model):
 
     @api.model
     def _reachable_status_domain(self, model_name, field_name, pinned=None):
-        """Which records of a stage model are statuses a document could really hold, from
-        the field's own domain.
-
-        The domain is read against a document that does not exist yet, so a leaf left
-        empty is widened to "some" — every stage of every project, for a Task. Where
-        the workflow's Applies To pins one of those fields, `pinned` carries it and the
-        leaf is read against that instead: a workflow for one project is then offered
-        that project's stages, and no others."""
+        """Which records of a stage model a document could really hold, from the field's own
+        domain. `pinned` carries what Applies To fixes, so a one-project flow gets its stages."""
         model = self.env[model_name]
         field = model._fields[field_name]
         domain = field.domain
@@ -863,22 +928,30 @@ class ApprovalWorkflow(models.Model):
                     value = blank[name]
                 except Exception:
                     continue
-                values[name] = (
+                value = (
                     (value.id if model._fields[name].type == 'many2one' else value.ids)
                     if isinstance(value, models.BaseModel) else value
                 )
+                values[name] = value if value else _Blank()
             try:
                 domain = safe_eval(domain, dict(values, uid=self.env.uid))
             except Exception:
                 return []
-            domain = [
-                (leaf[0], '!=', False)
-                if isinstance(leaf, (list, tuple)) and len(leaf) == 3
-                and leaf[1] in ('=', 'in') and not leaf[2]
-                else leaf
-                for leaf in (domain or [])
-            ]
-        return list(domain or [])
+            domain = [_widen(leaf) for leaf in (domain or [])]
+        domain = list(domain or [])
+        # A domain that leaves out every record is not narrowing the statuses down, it
+        # is reading the model wrongly; the model's own stages answer better than none.
+        comodel = self.env.get(getattr(field, 'comodel_name', None))
+        if domain and comodel is not None:
+            comodel = comodel.sudo()
+            if not comodel.search_count(domain, limit=1) and comodel.search_count([], limit=1):
+                _logger.info(
+                    "%s: the domain of %s.%s reaches no %s at all in this database (%s); "
+                    "every status of the model is offered instead",
+                    MODULE, model_name, field_name, field.comodel_name, domain,
+                )
+                return []
+        return domain
 
     @api.model
     def _status_values(self, model_name, field_name=None, pinned=None):
@@ -914,8 +987,7 @@ class ApprovalWorkflow(models.Model):
     @api.model
     @tools.ormcache('model_name', cache='templates')
     def _own_bars(self, model_name):
-        """The fields the model's own header really draws a status bar on: whatever a
-        statusbar widget draws and the form does not hide outright. This module's own
+        """The fields the model's own header really draws a status bar on. This module's own
         fields are left out, so a form already carrying the flow answers the same."""
         try:
             arch = _parse(_raw(self.env[model_name]).get_view(view_type='form')['arch'])
@@ -931,11 +1003,8 @@ class ApprovalWorkflow(models.Model):
 
     @api.model
     def _status_is_pickable(self, model_name, field_name=None):
-        """Whether a document of `model_name` is simply put into a status rather than
-        reaching it by pressing one of its own buttons: a status field the model itself
-        leaves writable. The engine then reaches it with `action_approval_set_status`,
-        exactly as it does a status bar somebody clicks — and for a status field the
-        model keeps to itself, it does not offer to reach it at all."""
+        """Whether a document is simply put into a status rather than reaching it by one of
+        its own buttons: a status field the model itself leaves writable."""
         model = self.env.get(model_name)
         field = self._status_field_for(model_name, field_name)
         if model is None or not field:
@@ -1046,6 +1115,14 @@ class ApprovalWorkflow(models.Model):
             # writable: the flow puts the document there itself.
             for value in states:
                 actions.setdefault(value, SET_STATUS)
+        # Last word to the hints, and only for a status the model really has.
+        for value, method in SEEDING_HINTS.get(model_name, {}).get('actions', {}).items():
+            if value not in position:
+                continue
+            if method and hasattr(model, method):
+                actions[value] = method
+            elif not method:
+                actions.pop(value, None)
         return actions
 
     @api.model
@@ -1076,12 +1153,6 @@ class ApprovalWorkflow(models.Model):
             (method, "%s (%s)" % (method, ', '.join(sorted(names))))
             for method, names in owners.items()
         )
-
-    def _native_action_for(self, native_value):
-        """The action that moves a document into `native_value`, read off the stage
-        standing for it, so changing its Reached By changes every button landing there."""
-        self.ensure_one()
-        return self._stage_for_native(native_value).native_method or False
 
     # --- Compute -----------------------------------------------------------
     @api.depends('model_name')
@@ -1146,8 +1217,9 @@ class ApprovalWorkflow(models.Model):
                 workflow.stage_ids.filtered('is_approval'),
             )
 
-    @api.depends('model_name', 'status_field', 'stage_ids.is_approval',
-                 'stage_ids.sequence', 'stage_ids.native_method', 'stage_ids.fold')
+    @api.depends('model_name', 'status_field', 'unavailable_type',
+                 'stage_ids.is_approval', 'stage_ids.sequence',
+                 'stage_ids.native_method', 'stage_ids.fold')
     def _compute_placement_warning(self):
         for workflow in self:
             warnings = [
@@ -1156,6 +1228,16 @@ class ApprovalWorkflow(models.Model):
                     for stage in workflow.stage_ids.filtered('is_approval')
                 ) if message
             ]
+            # A flow with no stages saves without complaint and then gates nothing,
+            # which is only ever a mistake worth saying out loud.
+            if workflow.model_name and not workflow.unavailable_type \
+                    and not workflow.stage_ids:
+                warnings.insert(0, _(
+                    "No statuses were found for %(model)s, so this workflow has no "
+                    "stages and holds no document back. Open the Stages page and press "
+                    "Load Default Stages & Buttons, or add the stages by hand.",
+                    model=workflow.model_label or workflow.model_name,
+                ))
             workflow.placement_warning = '\n\n'.join(warnings) or False
 
     @api.depends('transition_ids.native_method', 'model_name')
@@ -1195,14 +1277,18 @@ class ApprovalWorkflow(models.Model):
 
     # --- Constraints ---------------------------------------------------------
     @api.depends('transition_ids.trigger', 'transition_ids.stage_id',
-                 'transition_ids.next_stage_id')
+                 'transition_ids.next_stage_id', 'transition_ids.next_stage_id.fold')
     def _compute_confirm_transition_options(self):
-        """The buttons that leave a stage an Approve button lands the document on."""
+        """The buttons carrying a document on from where an Approve button lands it. One that
+        gives the document up instead — folded away, or a way out by name — is never offered:
+        approving is not a reason to cancel, and the only option on offer is pre-selected."""
         for workflow in self:
             transitions = workflow.transition_ids
             landing = transitions.filtered(lambda item: item.trigger == 'approve').next_stage_id
             workflow.confirm_transition_options = transitions.filtered(
-                lambda item: item.trigger == 'manual' and item.stage_id in landing,
+                lambda item: item.trigger == 'manual' and item.stage_id in landing
+                and not item.next_stage_id.fold
+                and not item.next_stage_id._is_abandonment(),
             )
 
     @api.onchange('after_approval')
@@ -1224,6 +1310,13 @@ class ApprovalWorkflow(models.Model):
             if workflow.after_approval != 'automatic':
                 continue
             button = workflow.confirm_transition_id
+            if not button and not workflow.confirm_transition_options:
+                raise ValidationError(_(
+                    "%s has nothing to press after its final approval: no button "
+                    "carries the document on from the stage the Approve button lands "
+                    "it on. Give that stage a button leading forward, or leave After "
+                    "Approval on Manual Next Stage.", workflow.display_name,
+                ))
             if not button:
                 raise ValidationError(_(
                     "Automatic Next Stage needs a button in Confirm With: the one to "
@@ -1235,6 +1328,82 @@ class ApprovalWorkflow(models.Model):
                     "With has to be a button leaving the stage the Approve button lands "
                     "the document on.",
                     button=button.display_name, workflow=workflow.display_name,
+                ))
+
+    def _applies_to_fault(self, model_name, path):
+        """What is wrong with the field path ``path`` on ``model_name``, said in a line,
+        or None where the whole path resolves."""
+        model = model_name
+        names = path.split('.')
+        for position, name in enumerate(names):
+            fields_of = self.env[model]._fields
+            field = fields_of.get(name)
+            if field is None:
+                close = difflib.get_close_matches(name, fields_of, 3, 0.7)
+                return _(
+                    "%(model)s has no field %(name)s.%(hint)s",
+                    model=self._model_label_for(model), name=name,
+                    hint=(_(" Did you mean %s?", ', '.join(close)) if close else ''),
+                )
+            if position == len(names) - 1:
+                return None
+            if not field.comodel_name or field.comodel_name not in self.env:
+                # More path than there is anything to follow: a plain value has no
+                # fields of its own to go on to.
+                return _(
+                    "%(name)s on %(model)s is not a link to another record, so there "
+                    "is no %(rest)s to read on it.",
+                    name=name, model=self._model_label_for(model),
+                    rest='.'.join(names[position + 1:]),
+                )
+            model = field.comodel_name
+        return None
+
+    def _applies_to_leaves(self, value):
+        """``value`` as a domain's own conditions and operators, or None where it is not one.
+        Anything else reads as no conditions, which is a workflow over every document."""
+        if not isinstance(value, (list, tuple)):
+            return None
+        for item in value:
+            if isinstance(item, str):
+                if item not in DOMAIN_OPERATORS:
+                    return None
+            elif not (isinstance(item, (list, tuple)) and len(item) == 3
+                      and isinstance(item[0], str)):
+                return None
+        return list(value)
+
+    @api.constrains('model_name', 'applies_to_domain')
+    def _check_applies_to_domain(self):
+        """Applies To has to name fields the model really has: one that cannot be read drives
+        no document at all, so the approval is switched off and nothing says so."""
+        for workflow in self:
+            raw = (workflow.applies_to_domain or '').strip()
+            model_name = workflow.model_name
+            if not raw or not model_name or model_name not in self.env:
+                continue
+            try:
+                leaves = self._applies_to_leaves(safe_eval(raw))
+            except Exception:
+                leaves = None
+            if leaves is None:
+                raise ValidationError(_(
+                    "The Applies To of %(workflow)s is not a list of conditions:\n"
+                    "%(domain)s\n"
+                    "Write it like [('amount_total', '>=', 1000)].",
+                    workflow=workflow.display_name, domain=raw,
+                ))
+            paths = domain_paths(leaves)
+            for path in paths:
+                fault = self._applies_to_fault(model_name, path)
+                if not fault:
+                    continue
+                raise ValidationError(_(
+                    "The Applies To of %(workflow)s asks for %(path)s. %(fault)s\n"
+                    "A condition on a field that is not there matches nothing, so the "
+                    "workflow would drive no document at all and every one of them "
+                    "would go through unapproved.",
+                    workflow=workflow.display_name, path=path, fault=fault,
                 ))
 
     @api.constrains('model_name', 'company_id', 'active', 'applies_to_domain')
@@ -1306,27 +1475,29 @@ class ApprovalWorkflow(models.Model):
         document.ensure_one()
         company = document.company_id if 'company_id' in document._fields else self.env.company
         candidates = self._workflow_ids_for(document._name, company.id)
+        # sudo: matched on the document, not the reader. Applies To may name a field only
+        # some roles may read, and raising there would leave the document ungoverned.
+        subject = document.sudo()
         for workflow in self.browse(candidates):
             domain = workflow._applies_to()
             if not domain:
                 return workflow
             try:
-                if document.filtered_domain(domain):
+                if subject.filtered_domain(domain):
                     return workflow
             except Exception:
                 _logger.warning(
                     "%s: the Applies To of the workflow %s cannot be read against %s "
                     "and is being ignored: %s",
-                    MODULE, workflow.name, document._name, workflow.applies_to_domain,
+                    MODULE, workflow.name, document._name,
+                    workflow.sudo().applies_to_domain,
                 )
         return self.browse()
 
     @api.model
     def _status_bar_setting(self):
-        """What each model's form was told to show, model by model. Kept in a system
-        parameter rather than on the workflow: a model may have several workflows, the
-        form is one, and a parameter needs no column to be added to a database that has
-        not been upgraded yet."""
+        """What each model's form was told to show. Kept in a system parameter: a model may
+        have several workflows and the form is one."""
         raw = self.env['ir.config_parameter'].sudo().get_param(STATUS_BAR_PARAMETER)
         try:
             setting = json.loads(raw or '{}')
@@ -1370,9 +1541,8 @@ class ApprovalWorkflow(models.Model):
     @api.model
     @tools.ormcache('key_model', cache='templates')
     def _keying_fields(self, key_model):
-        """Every (document model, field) whose link to `key_model` some workflow's
-        Applies To is read against. What says a Project is what a Task's workflow is
-        chosen by, without either model being named anywhere."""
+        """Every (document model, field) whose link to `key_model` some Applies To is read
+        against. What a Task's workflow is chosen by, without either model being named."""
         found = []
         for workflow in self.sudo().with_context(active_test=False).search(
                 [('model_name', '!=', False)]):
@@ -1408,9 +1578,8 @@ class ApprovalWorkflow(models.Model):
 
     @api.model
     def _action_keyed_on(self, record):
-        """The window on the workflows configured for the documents pointing at
-        `record`, with what a new one would be for already filled in where the link
-        leaves no doubt."""
+        """The window on the workflows configured for the documents pointing at `record`,
+        prefilled where the link leaves no doubt."""
         found = self._workflows_keyed_on(record)
         context = dict(self.env.context)
         keys = self._keying_fields(record._name)
@@ -1430,19 +1599,15 @@ class ApprovalWorkflow(models.Model):
         }
 
     def _pinned_values(self):
-        """What this workflow's Applies To pins its documents to, as {field: value}.
-
-        It is what makes a workflow for one project a workflow over that project's own
-        stages. Read from the same Applies To that chooses the workflow, so the stages
-        offered and the documents driven can never mean different things."""
+        """What this workflow's Applies To pins its documents to, as {field: value}. Read from
+        the same Applies To that chooses the workflow, so stages and documents agree."""
         self.ensure_one()
         return self._pinned_from(self.model_name, self._applies_to())
 
     @api.model
     def _pinned_from(self, model_name, domain):
-        """The {field: value} a domain pins: its equality leaves naming a field of the
-        model. A leaf on anything else narrows the documents without saying which one
-        status list they have, and is no help here."""
+        """The {field: value} a domain pins: its equality leaves naming a field of the model.
+        Any other leaf narrows the documents without saying which status list they have."""
         model = self.env.get(model_name) if model_name else None
         if model is None:
             return {}
@@ -1461,9 +1626,8 @@ class ApprovalWorkflow(models.Model):
 
     @api.model
     def _status_values_for_screen(self, model_name, field_name=None):
-        """The statuses to offer on the screen a stage is being edited on, pinned by the
-        Applies To that screen carries. The workflow is often not saved while it is being
-        drawn, so the domain travels in the context rather than being read back."""
+        """The statuses to offer on the screen a stage is edited on. The workflow is often
+        unsaved, so the domain travels in the context rather than being read back."""
         domain = []
         raw = self.env.context.get('awf_applies_to')
         if raw:
@@ -1476,20 +1640,79 @@ class ApprovalWorkflow(models.Model):
         )
 
     def _applies_to(self):
-        """This workflow's Applies To as a domain, empty where it covers everything."""
+        """This workflow's Applies To as a domain, empty where it covers everything. Read as
+        the engine: which documents a workflow drives is settled the same for every reader,
+        and the thresholds themselves are the approval administrators' business."""
         self.ensure_one()
         try:
-            domain = safe_eval(self.applies_to_domain or '[]')
+            domain = safe_eval(self.sudo().applies_to_domain or '[]')
         except Exception:
             return []
         return list(domain or [])
+
+    # --- What a change is noticed on ------------------------------------
+    @api.depends('model_name')
+    def _compute_available_recheck_field_ids(self):
+        field_model = self.env['ir.model.fields'].sudo()
+        cache = {}
+        for workflow in self:
+            name = workflow.model_name
+            if not name or name not in self.env:
+                workflow.available_recheck_field_ids = [Command.clear()]
+                continue
+            if name not in cache:
+                cache[name] = field_model.search([
+                    ('model', '=', name),
+                    ('name', 'in', [
+                        field.name for field in self.env[name]._fields.values()
+                        if field.store and field.name not in ENGINE_FIELDS
+                    ]),
+                ]).ids
+            workflow.available_recheck_field_ids = [Command.set(cache[name])]
+
+    def _recheck_line_paths(self, model, name):
+        """A one2many of the document's own lines, read as the values that make each
+        line up rather than as a list of ids, so a product swapped inside one counts."""
+        field = model._fields.get(name)
+        if not field or field.type != 'one2many':
+            return []
+        line = self.env.get(field.comodel_name)
+        return ['%s.%s' % (name, item) for item in RECHECK_LINE_FIELDS
+                if line is not None and item in line._fields]
+
+    def _derived_recheck_fields(self, model):
+        """What to watch where the workflow names nothing: the document's own values,
+        and its lines — a model named after it, never a document it merely leads to."""
+        prefix = model._name + '.'
+        return [name for name in RECHECK_DOCUMENT_FIELDS if name in model._fields] + [
+            name for name, field in model._fields.items()
+            if field.type == 'one2many'
+            and (field.comodel_name or '').startswith(prefix)
+        ]
+
+    def _recheck_paths(self, model):
+        """Every field path a change to an approved document is noticed on: Applies To, plus
+        the material content the workflow names or, where it names none, the document's own."""
+        self.ensure_one()
+        paths = list(domain_paths(self._applies_to()))
+        # Elevated: which fields the flow watches is its own bookkeeping, not something
+        # the approver needs rights over ir.model.fields to be told.
+        named = [item.name for item in self.sudo().recheck_field_ids
+                 if item.model == self.model_name and item.name in model._fields]
+        for name in (named or self._derived_recheck_fields(model)):
+            paths.extend(self._recheck_line_paths(model, name) or [name])
+        return list(dict.fromkeys(paths))
 
     @api.model
     @tools.ormcache()
     def _types_with_workflow(self):
         """The models somebody has configured a workflow for, so the gate costs nothing
         on the models nobody has. Dropped whenever a workflow is saved."""
-        return frozenset(self.search([]).mapped('model_name'))
+        # One entry answers for every user, so it must not depend on whose company
+        # rules filled it first: a narrower answer switches the gate off outright.
+        return frozenset(
+            self.sudo().with_context(active_test=True).search([]).mapped('model_name')
+        )
 
     @api.model
     @tools.ormcache('model_name', 'company_id')
@@ -1497,11 +1720,8 @@ class ApprovalWorkflow(models.Model):
         """The active workflows over `model_name`, narrowest first: a company's own
         before the open one, and within each the one that names its documents."""
         domain = [('model_name', '=', model_name), ('active', '=', True)]
-        # sudo: whether a workflow drives a document is a fact about the document, not
-        # about who is looking. Read as the reader and the company rules would answer
-        # differently per user, while this answer is cached per (model, company) for
-        # all of them — and a reader who cannot see the workflow would walk past the
-        # gate rather than be stopped by it.
+        # sudo: whether a workflow drives a document is a fact about the document, not about
+        # who is looking; a reader who cannot see the workflow would walk past the gate.
         found = self.sudo().search(
             domain + [('company_id', 'in', [company_id, False])]
             if company_id else domain + [('company_id', '=', False)])
@@ -1789,9 +2009,13 @@ class ApprovalWorkflow(models.Model):
         ordered = list(self._ordered_stages())
         native = [stage for stage in ordered
                   if stage.stage_kind == 'native' and not stage.fold]
-        # The last status the flow really reaches, or simply the last one it has.
-        anchor = next((stage for stage in reversed(native) if stage.native_method),
-                      native[-1] if native else self.env['approval.workflow.stage'])
+        # A hint names the status the approval guards; otherwise the last status the
+        # flow really reaches, or simply the last one it has.
+        wanted = SEEDING_HINTS.get(self.model_name, {}).get('gate_before')
+        anchor = next((stage for stage in native if stage.native_value == wanted), None)
+        anchor = anchor or next(
+            (stage for stage in reversed(native) if stage.native_method),
+            native[-1] if native else self.env['approval.workflow.stage'])
         position = ordered.index(anchor) if anchor and anchor in ordered else len(ordered)
         # Every stage the document can still be standing on when somebody submits it
         # gets a Send for Approval button.
@@ -1864,7 +2088,10 @@ class ApprovalWorkflow(models.Model):
             'name': _("%s to approve", model._description),
             'res_model': model_name,
             'view_mode': 'list,form',
-            'domain': "[('approva_state', '=', 'pending')]",
+            # Waiting on this user, not merely waiting: approval_user_ids names the
+            # approvers of the level the document stands on, nobody else.
+            'domain': "[('approva_state', '=', 'pending'), "
+                      "('approval_user_ids', 'in', [uid])]",
         })
         self._built('menu', model_name, 'ir.ui.menu', action and {
             'name': model._description,
@@ -2049,9 +2276,8 @@ class ApprovalWorkflow(models.Model):
             for node in existing.iter('button'):
                 if node.get('name') in driven:
                     _also_invisible(node, NATIVE_BUTTON_CONDITION % node.get('name'))
-        # A form that kept its own status control is told the approval in words beside
-        # it; one whose bar the flow took over is given the flow's own bar instead.
-        # Either way the moves are the header's buttons, drawn below.
+        # A form keeping its own status control is told the approval in words beside it; one
+        # whose bar the flow took over gets the flow's bar. Either way the moves are buttons.
         sources = ((HEADER_ARCH, DOCUMENT_STATUS_ARCH) if document_bar
                    else (HEADER_ARCH, FLOW_BAR_ARCH))
         for arch_source in sources:
@@ -2073,14 +2299,8 @@ class ApprovalWorkflow(models.Model):
     @api.model
     @tools.ormcache('model_name', cache='templates')
     def _flow_button_specs(self, model_name):
-        """Every button the active flows of `model_name` are configured with, as what a
-        header button is made of: the id the engine is called back with, what the button
-        is called, and the class its style asks for.
-
-        All of them, because which of them a document offers is a question about that
-        document and about who is looking, and the condition on each button is what
-        asks it. Nothing is named here: a button somebody adds is on the form as soon
-        as the forms are drawn again."""
+        """Every button the active flows of `model_name` are configured with. All of them:
+        which a document offers is asked per document and per user by each button's condition."""
         transitions = self.env['approval.workflow.transition'].sudo().search([
             ('workflow_id.model_name', '=', model_name),
             ('workflow_id.active', '=', True),
@@ -2093,13 +2313,8 @@ class ApprovalWorkflow(models.Model):
 
     @api.model
     def _draw_flow_buttons(self, model_name, header):
-        """Put the flow's moves in `header`: one ordinary button per configured button,
-        each shown only while the flow really offers that step on this document to this
-        user, which is what `approval_transition_ids` answers.
-
-        Ordinary buttons, drawn by the web client itself: the document is saved before
-        the engine is called, a wizard the engine hands back is opened, and a form has
-        nothing on it this module has to ship a widget for."""
+        """Put the flow's moves in `header`, each shown only while the flow offers that step.
+        Ordinary buttons, so the client saves first and opens any wizard handed back."""
         for transition_id, name, button_class in self._flow_button_specs(model_name):
             button = etree.SubElement(header, 'button')
             button.set('name', 'action_approval_transition')
@@ -2116,9 +2331,8 @@ class ApprovalWorkflow(models.Model):
     @api.model
     @tools.ormcache('model_name', cache='templates')
     def _document_owns_the_bar(self, model_name):
-        """Whether the document keeps the status bar its own modules drew and the flow
-        draws none of its own: what the model's workflows were configured to say, and
-        failing that what suits the document."""
+        """Whether the document keeps its own status bar and the flow draws none: what the
+        model's workflows were configured to say, failing that what suits the document."""
         said = self._status_bar_setting().get(model_name)
         if said in ('document', 'flow'):
             return said == 'document'
@@ -2126,24 +2340,14 @@ class ApprovalWorkflow(models.Model):
 
     @api.model
     def _bar_suits_the_document(self, model_name):
-        """Which bar suits `model_name` when nobody has said: the document's own wherever
-        the flow's could not stand in for it.
-
-        The flow's bar is one list of stages for the whole model, so it can stand in for
-        a bar that is the same list on every record and cannot stand in for one that is
-        not. A status kept in a many2one whose domain is read against the record — a
-        Task's stage, narrowed to the stages of its project — is the second kind:
-        replacing that bar would take a working bar away and put a list of stages the
-        record cannot be in where it used to be. The flow then shows itself beside that
-        bar in words, and goes on parking and gating exactly as it does everywhere else.
-        """
+        """Which bar suits `model_name` when nobody has said. The flow's one list per model
+        cannot stand in for a bar narrowed per record, so that kind keeps its own."""
         model = self.env.get(model_name)
         field = self._status_field_for(model_name)
         if model is None or not field:
             return False
-        # A bar on another field altogether — a Task's project stages, where the flow
-        # runs on its State. Taking the header over would hide a working bar and put
-        # the flow's own, which is a list of something else, where it used to be.
+        # A bar on another field altogether, such as a Task's project stages while the flow
+        # runs on State: taking the header over would hide a working bar.
         if self._own_bars(model_name) - {field}:
             return True
         status = model._fields[field]
@@ -2284,6 +2488,11 @@ class ApprovalWorkflow(models.Model):
         workflows._load_defaults_for_model()
         workflows._wire_new_approval_stages()
         workflows._after_configuration_change()
+        # The seeding has had its chance to give these levels a stage; ask now.
+        workflows = workflows.with_context(awf_defer_wiring=False)
+        workflows._check_levels_were_given_a_stage()
+        # Handed back without the flag: it belongs to this save, and anything done with
+        # these records afterwards has to be wired and checked like any other change.
         return workflows
 
     def write(self, vals):
@@ -2292,6 +2501,9 @@ class ApprovalWorkflow(models.Model):
         if vals.get('model_name') and 'unavailable_type' not in vals:
             # Given a model by hand, it is no longer waiting for the one it lost.
             vals = dict(vals, unavailable_type=False)
+        if 'active' in vals and not vals['active']:
+            # Before the save: once archived, no document names the workflow any more.
+            self.filtered('active')._release_waiting_documents()
         res = super(ApprovalWorkflow, self.with_context(awf_defer_wiring=True)).write(vals)
         if (vals.get('model_name') or vals.get('status_field_id')
                 or self._brings_stages(vals)):
@@ -2302,7 +2514,21 @@ class ApprovalWorkflow(models.Model):
         # After the whole save, so a stage that has its own way out is left alone.
         self._wire_new_approval_stages()
         self._after_configuration_change()
+        self._check_levels_were_given_a_stage()
         return res
+
+    def _check_levels_were_given_a_stage(self):
+        """Asked once a workflow's own save is over, when the levels it deferred have been
+        given the stage the seeding builds for them. Read again rather than off the cache:
+        that stage took the levels from its own side, which leaves theirs behind."""
+        if self.env.context.get('awf_defer_wiring'):
+            # A save inside the seeding's own: the outer one asks once it is finished.
+            return True
+        self.invalidate_recordset(['approval_line_ids'])
+        lines = self.approval_line_ids.with_context(awf_defer_wiring=False)
+        lines.invalidate_recordset(['stage_ids'])
+        lines._check_the_level_holds_a_stage()
+        return True
 
     def unlink(self):
         """Delete workflows, then let the database catch up with what is left. The pass
@@ -2316,9 +2542,8 @@ class ApprovalWorkflow(models.Model):
         return res
 
     def _drop_engine_fields(self, model_names):
-        """Take the engine off a model the last workflow for it has just left, so a
-        model is given back as it was found. Only where nothing ever happened there:
-        a model that carries real approvals keeps them, and is cleaned by hand."""
+        """Take the engine off a model the last workflow for it has left. Only where nothing
+        ever happened there: a model carrying real approvals keeps them."""
         registry = self.env.registry
         orphaned, in_use = [], {}
         for name in model_names:
@@ -2384,8 +2609,8 @@ class ApprovalWorkflow(models.Model):
         return carried
 
     def _release_waiting_documents(self):
-        """Let go of the documents still waiting on a workflow that is being deleted,
-        which would otherwise wait at Pending for ever. Only those actually waiting."""
+        """Let go of the documents still waiting on a workflow that is leaving, which would
+        otherwise keep its approvers and to-dos for ever. Only those actually waiting."""
         for workflow in self:
             model = self.env.get(workflow.model_name) if workflow.model_name else None
             if model is None or 'approva_state' not in model._fields:
@@ -2398,7 +2623,7 @@ class ApprovalWorkflow(models.Model):
             if not waiting:
                 continue
             _logger.info(
-                "%s: %s is being deleted; releasing %s %s still waiting on it",
+                "%s: %s is leaving; releasing %s %s still waiting on it",
                 MODULE, workflow.display_name, len(waiting), model._description,
             )
             waiting._approval_reset()
@@ -2497,13 +2722,8 @@ class ApprovalWorkflow(models.Model):
 
     @api.model
     def _reread_applies_to_fields(self):
-        """Keep the registry's note of what Applies To is read against in step with the
-        configuration, and ask for the registry to be loaded again where it has changed:
-        which fields a document watches to work its workflow out is fixed when the
-        registry is set up, so a domain given a new field needs a new one.
-
-        Read through the ORM rather than on a cursor of its own, because the change that
-        prompted this has not been committed yet and a second cursor would not see it."""
+        """Keep the registry's note of what Applies To is read against in step, and reload where
+        it changed. Through the ORM: the prompting change is uncommitted, so a second cursor would miss it."""
         registry = self.env.registry
         before = getattr(registry, '_awf_applies_to', None)
         rows = self.sudo().with_context(active_test=False).search_read(
@@ -2611,7 +2831,13 @@ class ApprovalWorkflow(models.Model):
         for position, stage in enumerate(ordered):
             if not stage._applies_to() or stage._transitions_of_kind('reject'):
                 continue
+            # A hint names the status a document is sent back to; otherwise the nearest
+            # stage before it a document can stand on.
+            wanted = SEEDING_HINTS.get(self.model_name, {}).get('send_back_to')
             target = next((
+                item for item in ordered
+                if wanted and item.native_value == wanted and not item._applies_to()
+            ), None) or next((
                 item for item in reversed(ordered[:position])
                 if not item.fold and not item._applies_to()
             ), None)
@@ -2697,6 +2923,16 @@ class ApprovalWorkflowLine(models.Model):
         help="What Approve By resolves to once the stage's and the workflow's settings "
              "have been taken into account.",
     )
+    decided_by = fields.Selection(
+        DECIDED_BY, string="Decided By",
+        help="How many of the approvers above this level waits for. Left empty, the "
+             "stage's — then the workflow's — setting applies.",
+    )
+    effective_decided_by = fields.Selection(
+        DECIDED_BY, string="Resolved Decided By", compute='_compute_effective_decided_by',
+        help="What Decided By resolves to once the stage's and the workflow's settings "
+             "have been taken into account.",
+    )
 
     @api.depends('approve_by', 'stage_ids.approve_by', 'stage_ids.workflow_id.approve_by',
                  'workflow_id.approve_by')
@@ -2711,6 +2947,20 @@ class ApprovalWorkflowLine(models.Model):
         if self.stage_ids:
             return self.stage_ids[:1]._effective_approve_by()
         return self.workflow_id.approve_by
+
+    @api.depends('decided_by', 'stage_ids.decided_by', 'stage_ids.workflow_id.decided_by',
+                 'workflow_id.decided_by')
+    def _compute_effective_decided_by(self):
+        for line in self:
+            line.effective_decided_by = line._effective_decided_by()
+
+    def _effective_decided_by(self):
+        self.ensure_one()
+        if self.decided_by:
+            return self.decided_by
+        if self.stage_ids:
+            return self.stage_ids[:1]._effective_decided_by()
+        return self.workflow_id.decided_by or 'any'
 
     # --- Constraints ---------------------------------------------------------
     @api.constrains('approve_by', 'job_id', 'user_ids', 'stage_ids', 'workflow_id')
@@ -2740,6 +2990,29 @@ class ApprovalWorkflowLine(models.Model):
                     workflow=line.workflow_id.display_name or _("this workflow"),
                 ))
 
+    def _check_the_level_holds_a_stage(self):
+        """A level on no stage holds nothing up: an approver is named, no document ever waits
+        for them, and without this nobody is told. Asked at the end of a save and never during
+        one: a level is created before it is linked, and the seeding builds its stage after."""
+        if self.env.context.get('awf_defer_wiring'):
+            return
+        bare = self.filtered(lambda line: not line.stage_ids)
+        if not bare:
+            return
+        # A stage takes its levels from its own side, which leaves the cache on theirs
+        # behind. Read the relation again before holding a level to account for it.
+        bare.invalidate_recordset(['stage_ids'])
+        for line in bare:
+            if line.stage_ids:
+                continue
+            raise ValidationError(_(
+                "The %(level)s level of %(workflow)s holds up no stage, so no document "
+                "would ever wait for it and every one of them would go through "
+                "unapproved.\nPick the stages this level approves at.",
+                level=dict(self._fields['level'].selection).get(line.level, line.level),
+                workflow=line.workflow_id.display_name or _("this workflow"),
+            ))
+
     @api.constrains('stage_ids', 'level')
     def _check_level_once_per_stage(self):
         """No stage may ask the same level twice — it would never be asked once."""
@@ -2761,12 +3034,8 @@ class ApprovalWorkflowLine(models.Model):
     @api.constrains('stage_ids', 'level', 'user_ids', 'job_id', 'approve_by',
                     'workflow_id')
     def _check_person_once_per_stage(self):
-        """Nobody decides twice in the same chain: whoever a level names is refused at
-        the other levels of its stages, named outright or reached through a position.
-
-        Two levels approving by job position name roles, not people, so different
-        positions pass even where one person holds both -- that person then decides
-        once as each. The same position twice is still one role asked twice."""
+        """Nobody decides twice in the same chain: a level's people are refused at the other
+        levels of its stages. Two job positions name roles, so one holder decides once as each."""
         labels = dict(self._fields['level'].selection)
         resolved = {}
 
@@ -2824,22 +3093,15 @@ class ApprovalWorkflowLine(models.Model):
         """Users allowed to decide on this level, resolved through jobs or users, and
         narrowed to the document's own company where there is one."""
         self.ensure_one()
-        if self._effective_approve_by() == 'user':
-            users = self.user_ids
-        elif not self.job_id:
-            users = self.env['res.users']
-        else:
-            domain = [('job_id', '=', self.job_id.id)]
-            company = self._approval_company(document)
-            if company:
-                domain.append(('company_id', 'in', company.ids))
-            users = self.env['hr.employee'].sudo().search(domain).user_id
+        # Archived on purpose and not by the active flag alone: a caller reading with
+        # active_test off must not be handed somebody who can no longer sign in.
+        users = self._named_approvers(document).filtered('active')
         users -= self._self_approvers(document, stage)
+        users -= self._already_decided(document, stage)
         if document is None or not document:
             return users
-        # Asked of the document rather than of the model, so a record rule answers too:
-        # a user who cannot open it cannot approve it, and naming them would park the
-        # document where nobody can decide.
+        # Asked of the document, not the model, so a record rule answers too: naming someone
+        # who cannot open it would park the document where nobody can decide.
         return users.filtered(lambda user: document.with_user(user).has_access('read'))
 
     # --- Who this level may name ----------------------------------------------
@@ -2859,13 +3121,8 @@ class ApprovalWorkflowLine(models.Model):
 
     @api.model
     def _model_readers(self, model_name):
-        """The internal users who may work in the app owning `model_name`, and the job
-        positions at least one of them holds.
-
-        The model's defining module names a category, and the privileges on it -- or on
-        one it descends from -- carry the groups the user form's app pickers set. Where
-        no app resolves, as for a model `base` defines, read access answers instead so
-        the picker narrows rather than emptying."""
+        """The internal users who may work in the app owning `model_name`, and the jobs they
+        hold. Read access answers where no app resolves, so the picker narrows rather than empties."""
         def unnarrowed():
             """Both pickers whole, for when neither an app nor an access list answers."""
             return (
@@ -2926,9 +3183,83 @@ class ApprovalWorkflowLine(models.Model):
                 return company
         return self.workflow_id.company_id
 
+    def _already_decided(self, document, stage=None):
+        """Whoever has already approved this document at this stage, their own level
+        included: nobody is asked the same question twice, whichever level put it to them.
+        A refusal is not counted — it ended the round, and the next one starts over.
+        The constraint says so when saved, this when the decision is taken."""
+        self.ensure_one()
+        empty = self.env['res.users']
+        if document is None or not document or not document.id:
+            return empty
+        stages = stage if stage is not None else self.stage_ids
+        if not stages:
+            return empty
+        return self.env['approval.record'].sudo().search([
+            ('res_model', '=', document._name),
+            ('res_id', '=', document.id),
+            ('stage_id', 'in', stages.ids),
+            ('status', '=', 'approved'),
+            ('is_cancelled', '=', False),
+        ]).approved_user_id
+
+    def _remaining_approvers(self, document, stage):
+        """Who this level is still waiting on, once somebody has decided. Any One Approver
+        is done with the first decision; Every Approver waits for each of the rest."""
+        self.ensure_one()
+        if self._effective_decided_by() != 'all':
+            return self.env['res.users']
+        return self._approvers(document, stage)
+
+    def _named_approvers(self, document=None, stand_in=True):
+        """The users this level names, through its job or by hand, before any narrowing.
+        Whoever is away is replaced by their delegate, unless asked for the names as
+        written. Who is asked is settled from here; what takes them out is settled above."""
+        self.ensure_one()
+        users = self.env['res.users']
+        if self._effective_approve_by() == 'user':
+            users = self.user_ids
+        elif self.job_id:
+            domain = [('job_id', '=', self.job_id.id)]
+            company = self._approval_company(document)
+            if company:
+                domain.append(('company_id', 'in', company.ids))
+            users = self.env['hr.employee'].sudo().search(domain).user_id
+        return users._approval_stand_ins() if stand_in else users
+
+    def _standing_in_for(self, user, document=None):
+        """Whose place this user is taking at this level, if anybody's. What the history
+        is stamped with, so a decision taken by a delegate reads as one."""
+        self.ensure_one()
+        return self._named_approvers(document, stand_in=False).filtered(
+            lambda other: other != user and other._approval_stand_in() == user,
+        )[:1]
+
+    def _no_approver_message(self, document, stage):
+        """Why this level has nobody left to ask. Where everyone it names raised or sent
+        the document, that is the rule doing its job and the message says so."""
+        self.ensure_one()
+        level = dict(self._fields['level'].selection).get(self.level, self.level)
+        named = self._named_approvers(document)
+        if named and named <= self._self_approvers(document, stage):
+            return _(
+                "The %(level)s level of %(stage)s is approved only by %(named)s, who "
+                "raised or sent %(document)s. That stage does not let anyone approve "
+                "what they put up themselves.\n"
+                "Ask somebody else to send it, or name another approver at that level.",
+                level=level, stage=stage.name,
+                named=', '.join(named.mapped('name')),
+                document=document.display_name,
+            )
+        return _(
+            "The %(level)s level of %(stage)s has no approver.\n"
+            "Check the Approval Workflow configuration.",
+            level=level, stage=stage.name,
+        )
+
     def _self_approvers(self, document, stage=None):
-        """The users a stage refuses to take a decision from on this document: whoever
-        raised it, where the stage it is standing on says so."""
+        """The users a stage refuses a decision from: whoever raised the document and whoever
+        sent it. Sending one for approval is standing behind it, the same as writing it."""
         self.ensure_one()
         empty = self.env['res.users']
         if document is None or not document:
@@ -2936,7 +3267,7 @@ class ApprovalWorkflowLine(models.Model):
         stages = stage if stage is not None else self.stage_ids
         if not stages.filtered('block_self_approval'):
             return empty
-        return document.create_uid
+        return document.create_uid | document.approval_submitted_uid
 
     # --- CRUD ------------------------------------------------------------------
     @api.model_create_multi
@@ -2951,6 +3282,8 @@ class ApprovalWorkflowLine(models.Model):
         lines = super().create(vals_list)
         lines.stage_ids._promote_to_approval()
         lines._wire_stages()
+        lines._resync_waiting_documents()
+        lines._check_levels_once_linked()
         return lines
 
     def write(self, vals):
@@ -2962,7 +3295,53 @@ class ApprovalWorkflowLine(models.Model):
         if 'stage_ids' in vals:
             self.stage_ids._promote_to_approval()
             self._wire_stages()
+            self._check_levels_once_linked()
+        if APPROVER_FIELDS & set(vals):
+            self._resync_waiting_documents()
         return res
+
+    def _check_levels_once_linked(self):
+        """Hold a level to having a stage, once whoever is saving it has had the chance to
+        give it one. A stage creates its levels before it links them, and says so."""
+        if self.env.context.get('awf_linking_levels'):
+            return True
+        self._check_the_level_holds_a_stage()
+        return True
+
+    def _resync_waiting_documents(self):
+        """Documents already waiting still name the approvers they were given at submission.
+        Say who approves again, so a change to the level reaches them."""
+        for line in self:
+            workflow = line.workflow_id
+            model = self.env.get(workflow.model_name or '')
+            if model is None or 'approva_state' not in model._fields:
+                continue
+            waiting = model.sudo().search([
+                ('approva_state', '=', 'pending'),
+                ('level_val', '=', int(line.level)),
+            ])
+            for document in waiting:
+                stage = document.approval_stage_id
+                if document.approval_workflow_id != workflow or stage not in line.stage_ids:
+                    continue
+                approvers = line._approvers(document, stage)
+                # Read past the active flag: an approver archived since is still on the
+                # document, and leaving them there is what makes it look decidable.
+                held = document.sudo().with_context(
+                    active_test=False,
+                ).approval_user_ids
+                if set(approvers.ids) == set(held.ids):
+                    continue
+                # Written past the active flag as well: a Set command only unlinks what it
+                # can see, and an archived approver would quietly stay on the document.
+                document.sudo().with_context(
+                    active_test=False,
+                ).approval_user_ids = [(6, 0, approvers.ids)]
+                document._approval_close_activities()
+                document._approval_schedule_activities(stage)
+                document._approval_report_approvers(stage, line, held - approvers,
+                                                    approvers)
+        return True
 
     def _wire_stages(self):
         """Give the stages this level guards their Approve, if they have none. Skipped
